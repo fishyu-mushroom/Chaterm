@@ -1,20 +1,23 @@
 import { hasPasswordPrompt, hasPasswordError, detectDirectConnectionReason } from './navigator'
-import { hasUserSelectionPrompt } from './parser'
+import { hasUserSelectionPrompt, pickJumpServerAssetId, findJumpServerUserId } from './parser'
 import { OutputParser } from './executor'
 import { jumpserverConnections, jumpserverExecStreams, deleteExecStreamPromise, getExecStreamPromise, setExecStreamPromise } from './state'
-import { JUMPSERVER_CONSTANTS, type JumpServerNavigationPath } from './constants'
+import { JUMPSERVER_CONSTANTS, JUMPSERVER_MENU_PTY, type JumpServerNavigationPath } from './constants'
 const logger = createLogger('jumpserver')
 
 export async function navigateToJumpServerAsset(
   stream: any,
   targetIp: string,
   navigationPath: JumpServerNavigationPath,
-  jumpserverUuid: string
+  jumpserverUuid: string,
+  targetHostname?: string
 ): Promise<void> {
   return new Promise((resolve, reject) => {
     let outputBuffer = ''
     let connectionPhase = 'connecting'
     let connectionEstablished = false
+    // JumpServer v5 lists the assets again when a connection attempt fails; selecting again would retry forever.
+    let assetSelected = false
 
     const cleanup = () => {
       stream.removeListener('data', dataHandler)
@@ -46,15 +49,30 @@ export async function navigateToJumpServerAsset(
       }
 
       if (connectionPhase === 'inputIp') {
+        const assetId = pickJumpServerAssetId(outputBuffer, targetIp, targetHostname)
+        if (assetId !== null && !assetSelected) {
+          logger.debug('JumpServer exec stream: Multiple assets share the target IP, selecting by name', {
+            event: 'jumpserver.exec.asset.select',
+            assetId
+          })
+          assetSelected = true
+          outputBuffer = ''
+          stream.write(assetId.toString() + '\r')
+          return
+        }
+
         if (hasUserSelectionPrompt(outputBuffer)) {
-          if (navigationPath.selectedUserId !== undefined) {
+          // JumpServer v5 moves recently used accounts to the top, so look the account up again
+          const selectedUserId =
+            (navigationPath.selectedUser && findJumpServerUserId(outputBuffer, navigationPath.selectedUser)) ?? navigationPath.selectedUserId
+          if (selectedUserId !== undefined) {
             logger.debug('JumpServer exec stream: User selection prompt detected, auto-selecting', {
               event: 'jumpserver.exec.user.autoselect',
-              selectedUserId: navigationPath.selectedUserId
+              selectedUserId
             })
             connectionPhase = 'selectUser'
             outputBuffer = ''
-            stream.write(navigationPath.selectedUserId.toString() + '\r')
+            stream.write(selectedUserId.toString() + '\r')
           } else {
             cleanup()
             reject(new Error('JumpServer exec stream: Multiple user scenario detected but selectedUserId not provided'))
@@ -198,7 +216,7 @@ export async function createJumpServerExecStream(connectionId: string): Promise<
         throw new Error(`JumpServer connection not found: ${connectionId}`)
       }
 
-      const { conn, jumpserverUuid, targetIp, navigationPath } = connData
+      const { conn, jumpserverUuid, targetIp, targetHostname, navigationPath } = connData
 
       if (!targetIp) {
         logger.error('Target asset information missing', { event: 'jumpserver.exec.target.missing', connectionId })
@@ -211,7 +229,7 @@ export async function createJumpServerExecStream(connectionId: string): Promise<
       }
 
       const execStream: any = await new Promise((resolve, reject) => {
-        conn.shell({ term: 'xterm-256color' }, (err: Error | undefined, stream: any) => {
+        conn.shell({ term: 'xterm-256color', ...JUMPSERVER_MENU_PTY }, (err: Error | undefined, stream: any) => {
           if (err) {
             logger.error('Exec stream creation failed', { event: 'jumpserver.exec.create.error', connectionId, error: err.message })
             reject(err)
@@ -221,7 +239,7 @@ export async function createJumpServerExecStream(connectionId: string): Promise<
         })
       })
 
-      await navigateToJumpServerAsset(execStream, targetIp, navigationPath, jumpserverUuid)
+      await navigateToJumpServerAsset(execStream, targetIp, navigationPath, jumpserverUuid, targetHostname)
 
       jumpserverExecStreams.set(connectionId, execStream)
 

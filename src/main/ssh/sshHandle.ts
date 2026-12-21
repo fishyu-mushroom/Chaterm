@@ -5,6 +5,7 @@ import { spawn } from 'child_process'
 import { Duplex } from 'stream'
 import * as net from 'net'
 import type { CommandGenerationContext } from '@shared/WebviewMessage'
+import { registerLatencyHandler } from './latency'
 const logger = createLogger('ssh')
 
 function safeAppPath(): string {
@@ -34,6 +35,7 @@ try {
 }
 import { createProxySocket } from './proxy'
 import { buildErrorResponse } from './jumpserver/errorUtils'
+import { hasAssetListPrompt } from './jumpserver/parser'
 import { createJumpHostTunnel, JumpHostAuth } from './jumpHost'
 
 import {
@@ -1525,8 +1527,10 @@ export const getSftpConnection = (id: string): any => {
 export const cleanSftpConnection = (id) => {
   // Clean up SFTP
   if (sftpConnections.get(id)) {
+    // The record also exists when SFTP failed to initialise for this session
+    // (the server has no SFTP subsystem); there is no channel to end then.
     const sftp = getSftpConnection(id)
-    sftp.end()
+    sftp?.end()
     sftpConnections.delete(id)
     // if (sshConnections.get(id + '-second')) {
     //   const connSec = sshConnections.get(id + '-second')
@@ -1589,7 +1593,10 @@ export const registerSSHHandlers = () => {
     const result = await new Promise((resolve, reject) => {
       handleAttemptConnection(_event, connectionInfo, resolve, reject, retryCount)
     })
-    captureDesktopSshConnected(result)
+    // "Test connection" in the host form opens a throwaway connection; it is not a session the user worked in.
+    if (connectionInfo?.source !== 'connection-test') {
+      captureDesktopSshConnected(result)
+    }
     return result
   })
 
@@ -1686,7 +1693,7 @@ export const registerSSHHandlers = () => {
         const exitCommands = ['exit', 'logout', '\x04']
 
         // JumpServer menu exit detection
-        if (dataStr.includes('[Host]>') && lastCommand && exitCommands.includes(lastCommand)) {
+        if (hasAssetListPrompt(dataStr) && lastCommand && exitCommands.includes(lastCommand)) {
           jumpserverLastCommand.delete(id)
           stream.write('q\r', (err) => {
             if (err)
@@ -2606,6 +2613,8 @@ export const registerSSHHandlers = () => {
       })
     })
   })
+  registerLatencyHandler((id) => sshConnections.get(id) ?? jumpserverConnections.get(id)?.conn)
+
   ipcMain.handle('ssh:cwd:get', async (_event, { id }: { id: string }) => {
     const isJump = jumpserverConnections.has(id)
     const shellPid = isJump ? jumpserverSessionPids.get(id) : sshSessionPids.get(id)
@@ -2779,6 +2788,7 @@ export const pickReconnectConnectionInfo = (connectionInfo: any) => {
     needProxy: connectionInfo.needProxy,
     proxyConfig: connectionInfo.proxyConfig,
     proxyCommand: connectionInfo.proxyCommand,
+    jumpHostUuid: connectionInfo.jumpHostUuid,
     connIdentToken: connectionInfo.connIdentToken,
     asset_type: connectionInfo.asset_type,
     assetUuid: connectionInfo.assetUuid,

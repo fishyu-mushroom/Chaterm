@@ -168,7 +168,8 @@ const setupHandlers = async () => {
 
   return {
     handlers,
-    createdClients
+    createdClients,
+    sftpConnections: sshHandle.sftpConnections
   }
 }
 
@@ -233,6 +234,35 @@ describe('sshHandle reconnect close classification', () => {
     })
   })
 
+  it('disconnects cleanly when SFTP was unavailable for the session', async () => {
+    const { handlers, sftpConnections } = await setupHandlers()
+    const id = 'session-no-sftp'
+    const sendSpy = vi.fn()
+    await connectAndOpenShell(handlers, id, sendSpy)
+    // What a server without an SFTP subsystem leaves behind after connecting.
+    sftpConnections.set(id, { isSuccess: false, error: 'sftp init error' })
+
+    const result = await handlers.get('ssh:disconnect')!({}, { id })
+
+    expect(result).toEqual({ status: 'success', message: 'Disconnected' })
+    expect(sftpConnections.has(id)).toBe(false)
+    // The session is fully released: a second request finds nothing to close.
+    expect(await handlers.get('ssh:disconnect')!({}, { id })).toEqual({ status: 'warning', message: 'No active connection' })
+  })
+
+  it('ends the SFTP channel on disconnect when one is open', async () => {
+    const { handlers, sftpConnections } = await setupHandlers()
+    const id = 'session-with-sftp'
+    await connectAndOpenShell(handlers, id, vi.fn())
+    const sftp = { end: vi.fn() }
+    sftpConnections.set(id, { isSuccess: true, sftp })
+
+    await handlers.get('ssh:disconnect')!({}, { id })
+
+    expect(sftp.end).toHaveBeenCalledTimes(1)
+    expect(sftpConnections.has(id)).toBe(false)
+  })
+
   it('emits unknown close info when transport closes without prior error', async () => {
     const { handlers, createdClients } = await setupHandlers()
     const id = 'session-unknown'
@@ -269,5 +299,41 @@ describe('sshHandle reconnect close classification', () => {
       isNetworkDisconnect: true,
       errorMessage: 'socket hang up while reading from channel'
     })
+  })
+
+  it('keeps the jump host when caching connection info for SFTP reconnects', async () => {
+    await setupHandlers()
+    const { pickReconnectConnectionInfo } = await import('../sshHandle')
+
+    expect(pickReconnectConnectionInfo({ id: 'session-jump', sshType: 'jumpserver', jumpHostUuid: 'jump-uuid' })).toMatchObject({
+      id: 'session-jump',
+      jumpHostUuid: 'jump-uuid'
+    })
+    expect(pickReconnectConnectionInfo({})).toBeNull()
+  })
+})
+
+describe('sshHandle JumpServer session exit', () => {
+  afterEach(() => {
+    vi.clearAllMocks()
+  })
+
+  // The asset list prompt is "[Host]>" up to JumpServer v4 and "Asset>" since v5.
+  it.each(['[Host]> ', 'Asset> '])('leaves the JumpServer menu when the target shell exits back to "%s"', async (prompt) => {
+    const { handlers } = await setupHandlers()
+    const jumpserver = await import('../jumpserverHandle')
+    const id = 'jumpserver-session'
+    const stream = new FakeShellStream()
+    const write = vi.spyOn(stream, 'write')
+    const conn = { end: vi.fn() }
+    jumpserver.jumpserverConnections.set(id, { conn } as any)
+    jumpserver.jumpserverShellStreams.set(id, stream as any)
+    jumpserver.jumpserverLastCommand.set(id, 'exit')
+
+    await handlers.get('ssh:shell')!({ sender: { send: vi.fn() } }, { id })
+    stream.emit('data', Buffer.from(`logout\r\n${prompt}`))
+
+    expect(write).toHaveBeenCalledWith('q\r', expect.any(Function))
+    expect(conn.end).toHaveBeenCalledTimes(1)
   })
 })

@@ -71,6 +71,30 @@ export interface OpenAiCompatibleModelInfo {
   apiFormat?: OpenAiApiFormat
 }
 
+// Endpoint bound to a single model, so models from different endpoints can
+// coexist. Stored per provider as one JSON secret keyed by model name. modelId is
+// the ID sent to the API when it differs from the name, so one model can be added
+// under several names.
+export interface ModelEndpointConfig {
+  baseUrl: string
+  apiKey: string
+  modelId?: string
+}
+
+export interface OpenAiModelConfig extends ModelEndpointConfig {
+  apiFormat?: OpenAiApiFormat
+}
+
+export function parseModelEndpointConfigs<T extends ModelEndpointConfig = OpenAiModelConfig>(raw?: string): Record<string, T> {
+  if (!raw) return {}
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Record<string, T>) : {}
+  } catch {
+    return {}
+  }
+}
+
 export interface ApiHandlerOptions {
   apiModelId?: string
   taskId?: string // Used to identify the task in API requests
@@ -86,10 +110,13 @@ export interface ApiHandlerOptions {
   liteLlmBaseUrl?: string
   liteLlmModelId?: string
   liteLlmApiKey?: string
+  liteLlmModelConfigs?: Record<string, ModelEndpointConfig>
   liteLlmModelInfo?: Partial<OpenAiCompatibleModelInfo>
   bedrockModelInfo?: Partial<ModelInfo>
   thinkingBudgetTokens?: number
   reasoningEffort?: string
+  chatReasoningEffort?: string
+  chatFastMode?: boolean
   requestTimeoutMs?: number
   onRetryAttempt?: (attempt: number, maxRetries: number, delay: number, error: any) => void
   deepSeekApiKey?: string
@@ -98,10 +125,12 @@ export interface ApiHandlerOptions {
   anthropicBaseUrl?: string
   anthropicModelId?: string
   anthropicModelInfo?: Partial<ModelInfo>
+  anthropicModelConfigs?: Record<string, ModelEndpointConfig>
   openAiBaseUrl?: string
   openAiApiKey?: string
   openAiModelId?: string
   openAiModelInfo?: Partial<OpenAiCompatibleModelInfo>
+  openAiModelConfigs?: Record<string, OpenAiModelConfig>
   ollamaModelId?: string
   ollamaBaseUrl?: string
   ollamaApiOptionsCtxNum?: string

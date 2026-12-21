@@ -3,7 +3,7 @@ import type { Client } from 'ssh2'
 import type { JumpServerConnectionInfo, JumpServerNavigationPath } from './constants'
 import { jumpserverConnections, jumpserverShellStreams, jumpserverConnectionStatus, jumpserverLastCommand, jumpserverInputBuffer } from './state'
 import { createJumpServerExecStream, executeCommandOnJumpServerExec } from './streamManager'
-import { parseJumpServerUsers, hasUserSelectionPrompt } from './parser'
+import { parseJumpServerUsers, hasUserSelectionPrompt, pickJumpServerAssetId } from './parser'
 import { handleJumpServerUserSelectionWithEvent } from './userSelection'
 import { hasPasswordPrompt, hasPasswordError, detectDirectConnectionReason, hasNoAssetsPrompt, createNoAssetsError } from './navigator'
 import { JUMPSERVER_CONSTANTS } from './constants'
@@ -40,6 +40,8 @@ export const setupJumpServerInteraction = (
   let connectionPhase: 'connecting' | 'inputIp' | 'selectUser' | 'inputPassword' | 'connected' = 'connecting'
   let connectionEstablished = false
   let connectionFailed = false
+  // JumpServer v5 lists the assets again when a connection attempt fails; selecting again would retry forever.
+  let assetSelected = false
 
   const navigationPath: JumpServerNavigationPath = {
     needsPassword: false
@@ -58,6 +60,7 @@ export const setupJumpServerInteraction = (
       stream,
       jumpserverUuid,
       targetIp: connectionInfo.targetIp,
+      targetHostname: connectionInfo.targetHostname,
       navigationPath
     })
     jumpserverShellStreams.set(connectionId, stream)
@@ -169,6 +172,15 @@ export const setupJumpServerInteraction = (
         return
       }
 
+      const assetId = pickJumpServerAssetId(outputBuffer, connectionInfo.targetIp, connectionInfo.targetHostname)
+      if (assetId !== null && !assetSelected) {
+        logger.debug('Multiple assets share the target IP, selecting by name', { event: 'jumpserver.asset.select', connectionId, assetId })
+        assetSelected = true
+        outputBuffer = ''
+        stream.write(assetId.toString() + '\r')
+        return
+      }
+
       if (hasUserSelectionPrompt(outputBuffer)) {
         logger.debug('Multiple user prompt detected, user selection required', { event: 'jumpserver.user.selection', connectionId })
         sendStatusUpdate('Multiple user accounts detected, please select...', 'info', 'ssh.jumpserver.multipleUsersDetected')
@@ -199,6 +211,10 @@ export const setupJumpServerInteraction = (
             connectionPhase = 'inputPassword'
 
             navigationPath.selectedUserId = selectedUserId
+            const selectedUser = users.find((user) => user.id === selectedUserId)
+            if (selectedUser) {
+              navigationPath.selectedUser = { name: selectedUser.name, username: selectedUser.username }
+            }
 
             stream.write(selectedUserId.toString() + '\r')
           })

@@ -25,6 +25,10 @@
                   v-if="isLockedModel(model.name)"
                   class="locked-model-icon"
                 />
+                <ModelLogo
+                  :model-name="model.name"
+                  :api-provider="model.apiProvider"
+                />
                 <img
                   v-if="model.name.endsWith('-Thinking')"
                   src="@/assets/icons/thinking.svg"
@@ -149,9 +153,27 @@
               <a-input-password
                 v-model:value="liteLlmApiKey"
                 :placeholder="$t('user.liteLlmApiKeyPh')"
+                @focus="keyAtFocus = liteLlmApiKey"
+                @blur="refreshModelsForKey('litellm')"
               />
               <p class="setting-description-no-padding">
                 {{ $t('user.liteLlmApiKeyDescribe') }}
+              </p>
+            </a-form-item>
+          </div>
+
+          <div class="setting-item">
+            <a-form-item
+              :label="$t('user.modelDisplayName')"
+              :label-col="{ span: 24 }"
+              :wrapper-col="{ span: 24 }"
+            >
+              <a-input
+                v-model:value="liteLlmDisplayName"
+                :placeholder="$t('user.modelDisplayNamePh')"
+              />
+              <p class="setting-description-no-padding">
+                {{ $t('user.modelDisplayNameDescribe') }}
               </p>
             </a-form-item>
           </div>
@@ -257,9 +279,27 @@
               <a-input-password
                 v-model:value="openAiApiKey"
                 :placeholder="$t('user.openAiApiKeyPh')"
+                @focus="keyAtFocus = openAiApiKey"
+                @blur="refreshModelsForKey('openai')"
               />
               <p class="setting-description-no-padding">
                 {{ $t('user.openAiApiKeyDescribe') }}
+              </p>
+            </a-form-item>
+          </div>
+
+          <div class="setting-item">
+            <a-form-item
+              :label="$t('user.modelDisplayName')"
+              :label-col="{ span: 24 }"
+              :wrapper-col="{ span: 24 }"
+            >
+              <a-input
+                v-model:value="openAiDisplayName"
+                :placeholder="$t('user.modelDisplayNamePh')"
+              />
+              <p class="setting-description-no-padding">
+                {{ $t('user.modelDisplayNameDescribe') }}
               </p>
             </a-form-item>
           </div>
@@ -463,6 +503,8 @@
               <a-input-password
                 v-model:value="deepSeekApiKey"
                 :placeholder="$t('user.deepSeekApiKeyPh')"
+                @focus="keyAtFocus = deepSeekApiKey"
+                @blur="refreshModelsForKey('deepseek')"
               />
               <p class="setting-description-no-padding">
                 {{ $t('user.deepSeekApiKeyDescribe') }}
@@ -549,9 +591,27 @@
               <a-input-password
                 v-model:value="anthropicApiKey"
                 :placeholder="$t('user.anthropicApiKeyPh')"
+                @focus="keyAtFocus = anthropicApiKey"
+                @blur="refreshModelsForKey('anthropic')"
               />
               <p class="setting-description-no-padding">
                 {{ $t('user.anthropicApiKeyDescribe') }}
+              </p>
+            </a-form-item>
+          </div>
+
+          <div class="setting-item">
+            <a-form-item
+              :label="$t('user.modelDisplayName')"
+              :label-col="{ span: 24 }"
+              :wrapper-col="{ span: 24 }"
+            >
+              <a-input
+                v-model:value="anthropicDisplayName"
+                :placeholder="$t('user.modelDisplayNamePh')"
+              />
+              <p class="setting-description-no-padding">
+                {{ $t('user.modelDisplayNameDescribe') }}
               </p>
             </a-form-item>
           </div>
@@ -669,6 +729,26 @@
               </div>
             </a-form-item>
           </div>
+
+          <div
+            v-if="ollamaModelDetails.length > 0"
+            class="setting-item local-model-details"
+          >
+            <div class="local-model-details-title">{{ $t('user.ollamaInstalledModels') }}</div>
+            <div
+              v-for="detail in ollamaModelDetails"
+              :key="detail.name"
+              class="local-model-detail-row"
+            >
+              <span class="local-model-name">{{ detail.name }}</span>
+              <span class="local-model-meta">{{ formatLocalModelMeta(detail) }}</span>
+              <span
+                v-if="detail.loadedBytes !== undefined"
+                class="local-model-loaded"
+                >{{ $t('user.ollamaModelLoaded', { size: formatBytes(detail.loadedBytes) }) }}</span
+              >
+            </div>
+          </div>
         </a-card>
       </div>
     </div>
@@ -676,11 +756,16 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { notification } from 'ant-design-vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch, type Ref } from 'vue'
+import { message, notification } from 'ant-design-vue'
 import { LockOutlined, SettingOutlined } from '@ant-design/icons-vue'
 import { updateGlobalState, getGlobalState, getSecret, storeSecret, getAllExtensionState } from '@renderer/agent/storage/state'
+import { sanitizeSecret } from '@renderer/agent/storage/sanitize-secret'
+import { parseModelEndpointConfigs, type OpenAiApiFormat, type OpenAiModelConfig } from '@renderer/agent/storage/shared'
+import type { SecretKey } from '@renderer/agent/storage/state-keys'
+import type { LocalModelDetail } from '@shared/api'
 import eventBus from '@/utils/eventBus'
+import ModelLogo from '@views/components/AiTab/components/ModelLogo.vue'
 import i18n from '@/locales'
 import { getUser } from '@api/user/user'
 import {
@@ -707,6 +792,23 @@ const lockedModelNames = ref<Set<string>>(new Set())
 const enterpriseConfigLocked = ref(false)
 
 const ENTERPRISE_MODEL_ID_PREFIX = 'enterprise:'
+
+// Providers whose models can each be bound to their own endpoint and display name.
+type EndpointProvider = 'openai' | 'litellm' | 'anthropic'
+
+const MODEL_ENDPOINT_SECRET_KEYS: Record<EndpointProvider, SecretKey> = {
+  openai: 'openAiModelConfigs',
+  litellm: 'liteLlmModelConfigs',
+  anthropic: 'anthropicModelConfigs'
+}
+
+const SAVE_ENDPOINT_FAILED_KEYS: Record<EndpointProvider, string> = {
+  openai: 'user.saveOpenAiConfigFailed',
+  litellm: 'user.saveLiteLlmConfigFailed',
+  anthropic: 'user.saveAnthropicConfigFailed'
+}
+
+const isEndpointProvider = (provider: string | undefined): provider is EndpointProvider => Boolean(provider && provider in MODEL_ENDPOINT_SECRET_KEYS)
 
 const isLockedModel = (name: string): boolean => lockedModelNames.value.has(name)
 const isEnterpriseModelOption = (option: Pick<ModelOption, 'id'> | undefined): boolean => Boolean(option?.id?.startsWith(ENTERPRISE_MODEL_ID_PREFIX))
@@ -745,13 +847,22 @@ const awsBedrockEndpoint = ref('')
 const liteLlmBaseUrl = ref('')
 const liteLlmApiKey = ref('')
 const liteLlmModelId = ref('')
+const liteLlmDisplayName = ref('')
 const deepSeekApiKey = ref('')
 const anthropicBaseUrl = ref('')
 const anthropicApiKey = ref('')
 const anthropicModelId = ref('')
+const anthropicDisplayName = ref('')
 const openAiBaseUrl = ref('https://api.openai.com/v1')
 const openAiApiKey = ref('')
 const openAiModelId = ref('')
+const openAiDisplayName = ref('')
+// Optional name a model is listed under, so one model ID can be added once per endpoint.
+const displayNames: Record<EndpointProvider, Ref<string>> = {
+  openai: openAiDisplayName,
+  litellm: liteLlmDisplayName,
+  anthropic: anthropicDisplayName
+}
 const openAiApiFormat = ref<'chat-completions' | 'responses'>('chat-completions')
 const ollamaBaseUrl = ref('http://localhost:11434')
 const ollamaModelId = ref('')
@@ -770,6 +881,7 @@ const fetchLoadingBedrock = ref(false)
 const liteLlmModels = ref<string[]>([])
 const openAiModels = ref<string[]>([])
 const ollamaModels = ref<string[]>([])
+const ollamaModelDetails = ref<LocalModelDetail[]>([])
 const anthropicModels = ref<string[]>([])
 const deepSeekModels = ref<string[]>([])
 const bedrockModels = ref<string[]>([])
@@ -874,6 +986,13 @@ const loadSavedConfig = async () => {
     if (enterpriseConfigLocked.value) {
       addModelSwitch.value = false
     }
+    await bindLegacyModels('openai')
+    await bindLegacyModels('litellm')
+    await bindLegacyModels('anthropic')
+    // The selected model may be a display name; show the model ID it is bound to.
+    openAiModelId.value = await resolveBoundModelId('openai', openAiModelId.value)
+    liteLlmModelId.value = await resolveBoundModelId('litellm', liteLlmModelId.value)
+    anthropicModelId.value = await resolveBoundModelId('anthropic', anthropicModelId.value)
   } catch (error) {
     logger.error('Failed to load config', { error: error })
     notification.error({
@@ -902,16 +1021,22 @@ const saveBedrockConfig = async () => {
   }
 }
 
-const saveLiteLlmConfig = async () => {
+const saveLiteLlmConfig = async (): Promise<boolean> => {
+  // Read the form once so edits made while saving cannot mix into this write.
+  const form = readEndpointForm('litellm')
   try {
-    await updateGlobalState('liteLlmBaseUrl', liteLlmBaseUrl.value)
-    await storeSecret('liteLlmApiKey', liteLlmApiKey.value)
+    // Legacy models still depend on the shared endpoint; pin it to them before it is replaced.
+    await bindLegacyModels('litellm')
+    await updateGlobalState('liteLlmBaseUrl', form.baseUrl)
+    await storeSecret('liteLlmApiKey', form.apiKey)
+    return true
   } catch (error) {
     logger.error('Failed to save LiteLLM config', { error: error })
     notification.error({
       message: t('user.error'),
       description: t('user.saveLiteLlmConfigFailed')
     })
+    return false
   }
 }
 
@@ -927,31 +1052,181 @@ const saveDeepSeekConfig = async () => {
   }
 }
 
-const saveAnthropicConfig = async () => {
+const saveAnthropicConfig = async (): Promise<boolean> => {
+  // Read the form once so edits made while saving cannot mix into this write.
+  const form = readEndpointForm('anthropic')
   try {
-    await updateGlobalState('anthropicBaseUrl', anthropicBaseUrl.value)
-    await storeSecret('anthropicApiKey', anthropicApiKey.value)
+    // Legacy models still depend on the shared endpoint; pin it to them before it is replaced.
+    await bindLegacyModels('anthropic')
+    await updateGlobalState('anthropicBaseUrl', form.baseUrl)
+    await storeSecret('anthropicApiKey', form.apiKey)
+    return true
   } catch (error) {
     logger.error('Failed to save Anthropic config', { error: error })
     notification.error({
       message: t('user.error'),
       description: t('user.saveAnthropicConfigFailed')
     })
+    return false
   }
 }
 
-const saveOpenAiConfig = async () => {
+const readOpenAiForm = (): OpenAiModelConfig => ({
+  baseUrl: openAiBaseUrl.value,
+  apiKey: openAiApiKey.value,
+  apiFormat: openAiApiFormat.value
+})
+
+const readEndpointForm = (provider: EndpointProvider): OpenAiModelConfig => {
+  switch (provider) {
+    case 'openai':
+      return readOpenAiForm()
+    case 'litellm':
+      return { baseUrl: liteLlmBaseUrl.value, apiKey: liteLlmApiKey.value }
+    case 'anthropic':
+      return { baseUrl: anthropicBaseUrl.value, apiKey: anthropicApiKey.value }
+  }
+}
+
+// Returns false when the shared settings were not saved.
+const saveOpenAiConfig = async (): Promise<boolean> => {
+  // Read the form once so edits made while saving cannot mix into this write.
+  const form = readOpenAiForm()
   try {
-    await updateGlobalState('openAiBaseUrl', openAiBaseUrl.value)
-    await storeSecret('openAiApiKey', openAiApiKey.value)
-    await updateGlobalState('openAiModelInfo', { apiFormat: openAiApiFormat.value })
+    // Legacy models still depend on the shared endpoint; pin it to them before it is replaced.
+    await bindLegacyModels('openai')
+    await updateGlobalState('openAiBaseUrl', form.baseUrl)
+    await storeSecret('openAiApiKey', form.apiKey)
+    await updateGlobalState('openAiModelInfo', { apiFormat: form.apiFormat })
+    return true
   } catch (error) {
     logger.error('Failed to save OpenAI config', { error: error })
     notification.error({
       message: t('user.error'),
       description: t('user.saveOpenAiConfigFailed')
     })
+    return false
   }
+}
+
+// Returns false when the shared settings were not saved.
+const saveSharedEndpoint = (provider: EndpointProvider): Promise<boolean> => {
+  switch (provider) {
+    case 'openai':
+      return saveOpenAiConfig()
+    case 'litellm':
+      return saveLiteLlmConfig()
+    case 'anthropic':
+      return saveAnthropicConfig()
+  }
+}
+
+const loadModelEndpointConfigs = async (provider: EndpointProvider): Promise<Record<string, OpenAiModelConfig>> => {
+  return parseModelEndpointConfigs(await getSecret(MODEL_ENDPOINT_SECRET_KEYS[provider]))
+}
+
+const saveModelEndpointConfigs = async (provider: EndpointProvider, configs: Record<string, OpenAiModelConfig>) => {
+  await storeSecret(MODEL_ENDPOINT_SECRET_KEYS[provider], Object.keys(configs).length > 0 ? JSON.stringify(configs) : undefined)
+}
+
+let modelEndpointConfigsQueue: Promise<void> = Promise.resolve()
+
+// Serialize each read-modify-write of the bindings so overlapping updates cannot
+// overwrite each other. `update` returns whether it changed the map.
+const updateModelEndpointConfigs = (provider: EndpointProvider, update: (configs: Record<string, OpenAiModelConfig>) => boolean): Promise<void> => {
+  const run = modelEndpointConfigsQueue.then(async () => {
+    const configs = await loadModelEndpointConfigs(provider)
+    if (!update(configs)) return
+    await saveModelEndpointConfigs(provider, configs)
+  })
+  modelEndpointConfigsQueue = run.catch(() => undefined)
+  return run
+}
+
+// The shared endpoint saved for a provider, or undefined when it is incomplete.
+const loadSharedEndpoint = async (provider: EndpointProvider): Promise<OpenAiModelConfig | undefined> => {
+  switch (provider) {
+    case 'openai': {
+      const baseUrl = (await getGlobalState('openAiBaseUrl')) as string | undefined
+      const apiKey = await getSecret('openAiApiKey')
+      if (!baseUrl || !apiKey) return undefined
+      const modelInfo = (await getGlobalState('openAiModelInfo')) as { apiFormat?: OpenAiApiFormat } | undefined
+      // Without a saved format these models used Chat Completions; keep that explicit.
+      return { baseUrl, apiKey, apiFormat: modelInfo?.apiFormat ?? 'chat-completions' }
+    }
+    case 'litellm': {
+      const baseUrl = (await getGlobalState('liteLlmBaseUrl')) as string | undefined
+      const apiKey = await getSecret('liteLlmApiKey')
+      return baseUrl && apiKey ? { baseUrl, apiKey } : undefined
+    }
+    case 'anthropic': {
+      const apiKey = await getSecret('anthropicApiKey')
+      if (!apiKey) return undefined
+      // The base URL is optional; an empty one means the official endpoint.
+      const baseUrl = ((await getGlobalState('anthropicBaseUrl')) as string | undefined) || ''
+      return { baseUrl, apiKey }
+    }
+  }
+}
+
+// Models added before per-model endpoints existed all use the shared endpoint.
+// Pin it to them so saving a different endpoint later does not break them.
+const bindLegacyModels = async (provider: EndpointProvider) => {
+  const sharedEndpoint = await loadSharedEndpoint(provider)
+  if (!sharedEndpoint) return
+
+  await updateModelEndpointConfigs(provider, (configs) => {
+    const legacyModels = modelOptions.value.filter((model) => model.apiProvider === provider && model.type === 'custom' && !configs[model.name])
+    if (legacyModels.length === 0) return false
+    for (const model of legacyModels) {
+      configs[model.name] = { ...sharedEndpoint }
+    }
+    return true
+  })
+}
+
+// Bind the endpoint captured from the form to the model being added. modelId is
+// stored only when the model was added under a different display name.
+// Returns false when the binding could not be saved.
+const bindModelEndpoint = async (provider: EndpointProvider, modelName: string, modelId: string, form: OpenAiModelConfig): Promise<boolean> => {
+  try {
+    await updateModelEndpointConfigs(provider, (configs) => {
+      // A re-entered key for an already used endpoint is a key rotation for that provider.
+      for (const config of Object.values(configs)) {
+        if (config.baseUrl === form.baseUrl) {
+          config.apiKey = form.apiKey
+        }
+      }
+      configs[modelName] = modelId === modelName ? { ...form } : { ...form, modelId }
+      return true
+    })
+    return true
+  } catch (error) {
+    logger.error('Failed to save model endpoint', { error: error, provider })
+    notification.error({
+      message: t('user.error'),
+      description: t(SAVE_ENDPOINT_FAILED_KEYS[provider])
+    })
+    return false
+  }
+}
+
+const removeModelEndpoint = async (provider: EndpointProvider, modelName: string) => {
+  try {
+    await updateModelEndpointConfigs(provider, (configs) => {
+      if (!configs[modelName]) return false
+      delete configs[modelName]
+      return true
+    })
+  } catch (error) {
+    logger.error('Failed to remove model endpoint', { error: error, provider })
+  }
+}
+
+// The saved model may be a display name; return the model ID it is bound to.
+const resolveBoundModelId = async (provider: EndpointProvider, modelName: string): Promise<string> => {
+  if (!modelName) return modelName
+  return (await loadModelEndpointConfigs(provider))[modelName]?.modelId || modelName
 }
 
 const saveOllamaConfig = async () => {
@@ -1051,7 +1326,9 @@ const handleCheck = async (provider: string): Promise<void> => {
         apiProvider: provider,
         liteLlmBaseUrl: liteLlmBaseUrl.value,
         liteLlmApiKey: liteLlmApiKey.value,
-        liteLlmModelId: liteLlmModelId.value
+        liteLlmModelId: liteLlmModelId.value,
+        // Validate the endpoint in the form, not one already bound to this model name.
+        liteLlmModelConfigs: {}
       }
       break
     case 'deepseek':
@@ -1068,7 +1345,9 @@ const handleCheck = async (provider: string): Promise<void> => {
         apiProvider: provider,
         anthropicApiKey: anthropicApiKey.value,
         anthropicBaseUrl: anthropicBaseUrl.value,
-        anthropicModelId: anthropicModelId.value
+        anthropicModelId: anthropicModelId.value,
+        // Validate the endpoint in the form, not one already bound to this model name.
+        anthropicModelConfigs: {}
       }
       break
     case 'openai':
@@ -1078,7 +1357,9 @@ const handleCheck = async (provider: string): Promise<void> => {
         openAiBaseUrl: openAiBaseUrl.value,
         openAiApiKey: openAiApiKey.value,
         openAiModelId: openAiModelId.value,
-        openAiModelInfo: { apiFormat: openAiApiFormat.value }
+        openAiModelInfo: { apiFormat: openAiApiFormat.value },
+        // Validate the endpoint in the form, not one already bound to this model name.
+        openAiModelConfigs: {}
       }
       break
     case 'ollama':
@@ -1134,7 +1415,39 @@ const handleCheck = async (provider: string): Promise<void> => {
   }
 }
 
-const handleFetchModels = async (provider: string) => {
+const formatBytes = (bytes: number): string => {
+  const gigabytes = bytes / 1024 ** 3
+  return gigabytes >= 1 ? `${gigabytes.toFixed(1)} GB` : `${Math.round(bytes / 1024 ** 2)} MB`
+}
+
+// Parameter count, quantization and size on disk, skipping whatever the server did not report.
+const formatLocalModelMeta = (detail: LocalModelDetail): string => {
+  return [detail.parameterSize, detail.quantization, detail.sizeBytes > 0 ? formatBytes(detail.sizeBytes) : undefined].filter(Boolean).join(' · ')
+}
+
+// Credential fields: drop invisible characters as soon as they are typed or pasted,
+// so checking, listing models and saving all use the same clean value.
+const credentialRefs = [liteLlmApiKey, deepSeekApiKey, anthropicApiKey, openAiApiKey, awsAccessKey, awsSecretKey, awsSessionToken]
+credentialRefs.forEach((credential) =>
+  watch(credential, (value) => {
+    const clean = sanitizeSecret(value ?? '')
+    if (clean !== value) credential.value = clean
+  })
+)
+
+// Value of the API key field when it received focus
+const keyAtFocus = ref('')
+
+// After the user changes an API key, list the provider's models with it. A rejected key
+// is reported right away with the provider's reason instead of on the first chat request.
+const refreshModelsForKey = async (provider: 'litellm' | 'openai' | 'deepseek' | 'anthropic') => {
+  const key = { litellm: liteLlmApiKey, openai: openAiApiKey, deepseek: deepSeekApiKey, anthropic: anthropicApiKey }[provider].value
+  if (!key || key === keyAtFocus.value) return
+  if ((provider === 'litellm' && !liteLlmBaseUrl.value) || (provider === 'openai' && !openAiBaseUrl.value)) return
+  await handleFetchModels(provider, true)
+}
+
+const handleFetchModels = async (provider: string, quietOnSuccess = false) => {
   let fetchOptions: Record<string, unknown> = {}
 
   switch (provider) {
@@ -1196,7 +1509,7 @@ const handleFetchModels = async (provider: string) => {
   try {
     const result = await (
       window.api as unknown as {
-        fetchProviderModels: (config: unknown) => Promise<{ models: string[]; error?: string }>
+        fetchProviderModels: (config: unknown) => Promise<{ models: string[]; error?: string; details?: LocalModelDetail[] }>
       }
     ).fetchProviderModels(fetchOptions)
 
@@ -1209,14 +1522,15 @@ const handleFetchModels = async (provider: string) => {
     } else {
       if (provider === 'litellm') liteLlmModels.value = result.models
       else if (provider === 'openai') openAiModels.value = result.models
-      else if (provider === 'ollama') ollamaModels.value = result.models
-      else if (provider === 'anthropic') anthropicModels.value = result.models
+      else if (provider === 'ollama') {
+        ollamaModels.value = result.models
+        ollamaModelDetails.value = result.details ?? []
+      } else if (provider === 'anthropic') anthropicModels.value = result.models
       else if (provider === 'deepseek') deepSeekModels.value = result.models
       else if (provider === 'bedrock') bedrockModels.value = result.models
-      notification.success({
-        message: t('user.fetchModelsSuccessMessage', { count: result.models.length }),
-        duration: 3
-      })
+      if (!quietOnSuccess) {
+        message.success(t('user.fetchModelsSuccessMessage', { count: result.models.length }), 3)
+      }
     }
   } catch (error) {
     notification.error({
@@ -1293,7 +1607,7 @@ const saveModelLimits = async (model: ModelOption): Promise<void> => {
   cancelModelLimits()
 }
 
-const removeModel = (model) => {
+const removeModel = async (model) => {
   if (enterpriseConfigLocked.value) {
     return
   }
@@ -1302,7 +1616,14 @@ const removeModel = (model) => {
     const index = modelOptions.value.findIndex((m) => m.id === model.id)
     if (index !== -1) {
       modelOptions.value.splice(index, 1)
-      saveModelOptions()
+      // Keep the endpoint binding until the removal is persisted.
+      if (!(await saveModelOptions())) {
+        modelOptions.value.splice(index, 0, model)
+        return
+      }
+      if (isEndpointProvider(model.apiProvider)) {
+        void removeModelEndpoint(model.apiProvider, model.name)
+      }
     }
   }
 }
@@ -1339,12 +1660,14 @@ const saveModelOptions = async () => {
     await updateGlobalState('modelOptions', serializableModelOptions)
     await updateGlobalState('modelLimits', modelLimits)
     eventBus.emit('SettingModelOptionsChanged')
+    return true
   } catch (error) {
     logger.error('Failed to save model options', { error: error })
     notification.error({
       message: 'Error',
       description: 'Failed to save model options'
     })
+    return false
   }
 }
 
@@ -1540,7 +1863,7 @@ const handleSave = async (provider) => {
       break
     case 'litellm':
       modelId = liteLlmModelId.value
-      modelName = liteLlmModelId.value
+      modelName = liteLlmDisplayName.value.trim() || liteLlmModelId.value
       break
     case 'deepseek':
       modelId = deepSeekModelId.value
@@ -1548,11 +1871,11 @@ const handleSave = async (provider) => {
       break
     case 'anthropic':
       modelId = anthropicModelId.value
-      modelName = anthropicModelId.value
+      modelName = anthropicDisplayName.value.trim() || anthropicModelId.value
       break
     case 'openai':
       modelId = openAiModelId.value
-      modelName = openAiModelId.value
+      modelName = openAiDisplayName.value.trim() || openAiModelId.value
       break
     case 'ollama':
       modelId = ollamaModelId.value
@@ -1574,7 +1897,8 @@ const handleSave = async (provider) => {
   if (existingModel) {
     notification.error({
       message: 'Error',
-      description: t('user.addModelExistError'),
+      // Providers with per-model endpoints can add the same model again under another display name.
+      description: t(isEndpointProvider(provider) ? 'user.addModelExistUseDisplayName' : 'user.addModelExistError'),
       duration: 3
     })
     return
@@ -1585,26 +1909,28 @@ const handleSave = async (provider) => {
     case 'bedrock':
       await saveBedrockConfig()
       break
-    case 'litellm':
-      await saveLiteLlmConfig()
-      break
     case 'deepseek':
       await saveDeepSeekConfig()
       break
+    case 'litellm':
     case 'anthropic':
-      await saveAnthropicConfig()
+    case 'openai': {
+      // Snapshot the form before the first await; the shared save reads the same values synchronously.
+      const form = readEndpointForm(provider)
+      // Do not add a model while legacy models are unpinned or its endpoint binding was not saved.
+      if (!(await saveSharedEndpoint(provider))) return
+      if (!(await bindModelEndpoint(provider, modelName, modelId, form))) return
+      displayNames[provider].value = ''
       break
-    case 'openai':
-      await saveOpenAiConfig()
-      break
+    }
     case 'ollama':
       await saveOllamaConfig()
       break
   }
 
-  // Add new model
+  // Add new model. The name is the unique key; the model ID may repeat under different names.
   const newModel = {
-    id: modelId,
+    id: modelName,
     name: modelName,
     checked: true,
     type: 'custom',
@@ -1644,7 +1970,7 @@ const handleSave = async (provider) => {
   margin: 30px 16px 16px 28px;
 
   h3 {
-    font-size: 20px;
+    font-size: var(--font-size-xl);
     font-weight: bold;
     line-height: 1.3;
     margin: 0;
@@ -1655,7 +1981,7 @@ const handleSave = async (provider) => {
 .model-limits-hint {
   margin: 6px 0 0;
   color: var(--text-color-tertiary);
-  font-size: 12px;
+  font-size: var(--font-size-xs);
   font-weight: normal;
 }
 
@@ -1669,14 +1995,43 @@ const handleSave = async (provider) => {
 
 .setting-description {
   margin-top: 8px;
-  font-size: 12px;
+  font-size: var(--font-size-xs);
   color: var(--text-color);
   padding-left: 22px;
 }
 
+.local-model-details {
+  .local-model-details-title {
+    margin-bottom: 4px;
+    color: var(--text-color-secondary);
+    font-size: var(--font-size-xs);
+  }
+
+  .local-model-detail-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 2px 0;
+    font-size: var(--font-size-xs);
+  }
+
+  .local-model-name {
+    color: var(--text-color);
+  }
+
+  .local-model-meta,
+  .local-model-loaded {
+    color: var(--text-color-secondary);
+  }
+
+  .local-model-loaded {
+    margin-left: auto;
+  }
+}
+
 .setting-description-no-padding {
   margin-top: 8px;
-  font-size: 12px;
+  font-size: var(--font-size-xs);
   color: var(--text-color);
 }
 
@@ -1704,7 +2059,7 @@ const handleSave = async (provider) => {
 
   &:hover,
   &:focus {
-    border-color: #1890ff;
+    border-color: var(--primary-color);
   }
 
   &::placeholder {
@@ -1741,36 +2096,14 @@ const handleSave = async (provider) => {
   &.ant-select-focused {
     .ant-select-selector {
       background-color: var(--bg-color-octonary) !important;
-      border-color: #1890ff !important;
+      border-color: var(--primary-color) !important;
     }
   }
 }
 
 :deep(.ant-checkbox-checked .ant-checkbox-inner) {
-  background-color: #1890ff !important;
-  border-color: #1890ff !important;
-}
-
-// Dropdown menu styles
-:deep(.ant-select-dropdown) {
-  background-color: var(--bg-color-octonary);
-  border: 1px solid rgba(255, 255, 255, 0.15);
-
-  .ant-select-item {
-    color: var(--text-color-secondary);
-    background-color: var(--bg-color-octonary);
-
-    &-option-active,
-    &-option-selected {
-      color: var(--text-color-secondary) !important; // Add selected item text color
-      background-color: rgba(24, 144, 255, 0.2);
-    }
-
-    &-option:hover {
-      color: var(--text-color-secondary);
-      background-color: rgba(255, 255, 255, 0.08);
-    }
-  }
+  background-color: var(--primary-color) !important;
+  border-color: var(--primary-color) !important;
 }
 
 // Color of selected items in select box
@@ -1806,7 +2139,7 @@ const handleSave = async (provider) => {
 
     // Styles for selected portion of track
     .ant-slider-track {
-      background-color: #1890ff;
+      background-color: var(--primary-color);
     }
 
     // Slider handle styles
@@ -1833,8 +2166,8 @@ const handleSave = async (provider) => {
 }
 
 .error-message {
-  color: #ff4d4f;
-  font-size: 12px;
+  color: var(--error-color);
+  font-size: var(--font-size-xs);
   margin-top: 4px;
 }
 
@@ -1865,8 +2198,8 @@ const handleSave = async (provider) => {
   .message {
     width: 100%;
     padding: 8px 12px;
-    border-radius: 12px;
-    font-size: 12px;
+    border-radius: var(--radius-xl);
+    font-size: var(--font-size-xs);
     line-height: 1.5;
 
     &.user {
@@ -1894,7 +2227,7 @@ const handleSave = async (provider) => {
   color: var(--text-color) !important;
   border: none !important;
   box-shadow: none !important;
-  transition: background 0.2s;
+  transition: background var(--motion-duration-base) var(--motion-ease);
 }
 
 .fetch-btn:hover,
@@ -1910,7 +2243,7 @@ const handleSave = async (provider) => {
   color: var(--text-color) !important;
   border: none !important;
   box-shadow: none !important;
-  transition: background 0.2s;
+  transition: background var(--motion-duration-base) var(--motion-ease);
 }
 
 .check-btn:hover,
@@ -1935,7 +2268,7 @@ const handleSave = async (provider) => {
   height: 16px;
   margin-right: 6px;
   filter: var(--icon-filter, invert(0.25));
-  transition: filter 0.2s ease;
+  transition: filter var(--motion-duration-base) var(--motion-ease);
 }
 
 .model-list {
@@ -1949,8 +2282,8 @@ const handleSave = async (provider) => {
   flex-direction: column;
   align-items: stretch;
   padding: 4px 8px;
-  border-radius: 4px;
-  transition: background-color 0.2s;
+  border-radius: var(--radius-sm);
+  transition: background-color var(--motion-duration-base) var(--motion-ease);
   min-height: 28px;
   box-sizing: border-box;
 }
@@ -1985,7 +2318,7 @@ const handleSave = async (provider) => {
   margin: 8px 0 4px 24px;
   padding: 10px;
   border: 1px solid var(--text-color-quaternary);
-  border-radius: 6px;
+  border-radius: var(--radius-md);
   background: var(--bg-color-secondary);
 }
 
@@ -2003,17 +2336,20 @@ const handleSave = async (provider) => {
   width: 100%;
   background-color: var(--input-number-bg) !important;
   border: 1px solid var(--border-color) !important;
-  border-radius: 6px;
+  border-radius: var(--radius-md);
   color: var(--text-color) !important;
-  transition: all 0.3s;
+  transition:
+    border-color var(--motion-duration-slow) var(--motion-ease),
+    box-shadow var(--motion-duration-slow) var(--motion-ease),
+    background-color var(--motion-duration-slow) var(--motion-ease);
 }
 
 .model-limits-fields :deep(.ant-input-number:hover),
 .model-limits-fields :deep(.ant-input-number:focus),
 .model-limits-fields :deep(.ant-input-number-focused) {
   background-color: var(--input-number-hover-bg) !important;
-  border-color: #1890ff !important;
-  box-shadow: 0 0 0 2px rgba(24, 144, 255, 0.2);
+  border-color: var(--primary-color) !important;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--primary-color) 20%, transparent);
 }
 
 .model-limits-fields :deep(.ant-input-number-input) {
@@ -2054,7 +2390,7 @@ const handleSave = async (provider) => {
 
 .locked-model-icon {
   margin-right: 6px;
-  font-size: 12px;
+  font-size: var(--font-size-xs);
   color: var(--text-color-tertiary);
 }
 
@@ -2076,7 +2412,7 @@ const handleSave = async (provider) => {
 }
 
 .remove-icon {
-  font-size: 16px;
+  font-size: var(--font-size-lg);
   font-weight: bold;
   line-height: 1;
 }
@@ -2101,8 +2437,8 @@ const handleSave = async (provider) => {
 }
 
 :deep(.ant-checkbox-checked .ant-checkbox-inner) {
-  background-color: #1890ff !important;
-  border-color: #1890ff !important;
+  background-color: var(--primary-color) !important;
+  border-color: var(--primary-color) !important;
 }
 
 .add-model-switch {
@@ -2114,23 +2450,6 @@ const handleSave = async (provider) => {
     margin-right: 16px;
     color: var(--text-color-secondary);
   }
-
-  :deep(.ant-switch) {
-    background-color: var(--bg-color-octonary);
-    transition: background-color 0.1s ease !important; // Reduce transition time
-
-    &.ant-switch-checked {
-      background-color: #1890ff;
-
-      &:hover:not(.ant-switch-disabled) {
-        background-color: #1890ff; // Keep blue when hovered in selected state
-      }
-    }
-
-    &:hover:not(.ant-switch-disabled):not(.ant-switch-checked) {
-      background-color: var(--bg-color-octonary); // Keep gray when hovered in unselected state
-    }
-  }
 }
 
 .save-btn {
@@ -2139,7 +2458,7 @@ const handleSave = async (provider) => {
   color: var(--text-color) !important;
   border: none !important;
   box-shadow: none !important;
-  transition: background 0.2s;
+  transition: background var(--motion-duration-base) var(--motion-ease);
 }
 
 .save-btn:hover,
@@ -2175,8 +2494,8 @@ const handleSave = async (provider) => {
 
   h4 {
     margin: 0;
-    font-size: 16px;
-    color: #1890ff;
+    font-size: var(--font-size-lg);
+    color: var(--primary-color);
   }
 }
 </style>

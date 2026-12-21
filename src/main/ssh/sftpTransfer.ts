@@ -18,6 +18,7 @@ import {
 import { jumpserverConnections } from './jumpserverHandle'
 import { getConnectionPoolKey, createProxyCommandSocket } from './sshHandle'
 import { createProxySocket } from './proxy'
+import { createJumpHostTunnelByUuid } from './jumpHostResolver'
 import { getAlgorithmsByAssetType } from './algorithms'
 import { getPackageInfo } from './jumpserver/connectionManager'
 import type { SftpDownloadFileArgs } from '../../shared/sftp-types'
@@ -270,6 +271,8 @@ export const registerFileSystemHandlers = () => {
   })
 
   ipcMain.handle('ssh:sftp:write-file', (event, args) => writeRemoteFileBySftp(event, args))
+
+  ipcMain.handle('ssh:sftp:read-file', (event, args) => readRemoteFileBySftp(event, args))
 
   ipcMain.handle('ssh:sftp:download-directory', (event, args) => handleDirectoryDownload(event, args.id, args.remoteDir, args.localDir))
 
@@ -718,6 +721,36 @@ export async function writeRemoteFileBySftp(event: any, args: WriteRemoteFileArg
     const sftp = await ensureSftpReady(event, id)
     await pipeline(createUtf8TextReadStream(String(args?.content ?? '')), sftp.createWriteStream(remotePath, { flags: 'w' }))
     return { status: 'success', remotePath }
+  } catch (e: any) {
+    return { status: 'error', message: errToMessage(e) }
+  }
+}
+
+type ReadRemoteFileResult = { status: 'success'; base64: string; size: number } | { status: 'error'; message: string; code?: 'too_large' }
+
+// Previews are held in memory and sent over IPC, so cap what a single read may return.
+export const READ_FILE_MAX_BYTES = 20 * 1024 * 1024
+
+export async function readRemoteFileBySftp(event: any, args: { id: string; remotePath: string }): Promise<ReadRemoteFileResult> {
+  const id = String(args?.id || '')
+  const remotePath = toPosix(String(args?.remotePath || ''))
+
+  if (!id || !remotePath) {
+    return { status: 'error', message: 'missing id or remotePath' }
+  }
+
+  try {
+    const sftp = await ensureSftpReady(event, id)
+    const st = await sftpStat(sftp, remotePath)
+    const size = Number(st?.size) || 0
+    if (size > READ_FILE_MAX_BYTES) {
+      return { status: 'error', code: 'too_large', message: 'file is too large to preview' }
+    }
+
+    const data = await new Promise<Buffer>((resolve, reject) => {
+      sftp.readFile(remotePath, (err: any, buf: Buffer) => (err ? reject(err) : resolve(buf)))
+    })
+    return { status: 'success', base64: data.toString('base64'), size: data.length }
   } catch (e: any) {
     return { status: 'error', message: errToMessage(e) }
   }
@@ -2779,8 +2812,21 @@ function openShell(conn: any, connectionInfo: any) {
 }
 
 const connectJumpServerSftpNew = async (_event: any, connectionInfo: any, options?: { skipReusableConn?: Client }): Promise<SftpConnectResult> => {
-  const { id, host, port, username, password, privateKey, passphrase, needProxy, proxyConfig, proxyCommand, connIdentToken, asset_type } =
-    connectionInfo
+  const {
+    id,
+    host,
+    port,
+    username,
+    password,
+    privateKey,
+    passphrase,
+    needProxy,
+    proxyConfig,
+    proxyCommand,
+    jumpHostUuid,
+    connIdentToken,
+    asset_type
+  } = connectionInfo
   // Try a live JumpServer connect-side session first, then fall back to an SFTP-owned one.
   const reusableConn = findReusableJumpServerConn(connectionInfo, options?.skipReusableConn)
   if (reusableConn) {
@@ -2838,11 +2884,29 @@ const connectJumpServerSftpNew = async (_event: any, connectionInfo: any, option
     return { status: 'error', message: 'Missing authentication info: private key or password required' }
   }
 
+  let jumpClient: Client | undefined
   try {
     if (proxyCommand) {
       connectConfig.sock = await createProxyCommandSocket(proxyCommand, host, port || 22)
       delete connectConfig.host
       delete connectConfig.port
+    } else if (jumpHostUuid) {
+      const tunnel = await createJumpHostTunnelByUuid(jumpHostUuid, host, port || 22)
+      // The request may have been cancelled or superseded while the tunnel was being created.
+      const p = getPending(id)
+      if (!p || p.requestId !== requestId || p.cancelled) {
+        tunnel.jumpClient.end()
+        if (p?.requestId === requestId) clearPending(id)
+        return { status: 'cancelled', message: 'cancelled' }
+      }
+      connectConfig.sock = tunnel.sock
+      jumpClient = tunnel.jumpClient
+      // Tear down the jump connection together with the SFTP-owned bastion connection.
+      const tearDownJump = () => {
+        tunnel.jumpClient.end()
+      }
+      conn.once('close', tearDownJump)
+      conn.once('error', tearDownJump)
     } else if (needProxy) {
       connectConfig.sock = await createProxySocket(proxyConfig, host, port || 22)
     }
@@ -2908,7 +2972,14 @@ const connectJumpServerSftpNew = async (_event: any, connectionInfo: any, option
       await cleanupJumpServerSftpOnlySession('SFTP connection ended')
     })
 
-    conn.connect(connectConfig)
+    try {
+      conn.connect(connectConfig)
+    } catch (err: any) {
+      // ssh2 can throw synchronously (e.g. key parsing) before it emits any event.
+      clearPending(id)
+      jumpClient?.end()
+      safeResolve({ status: 'error', message: `JumpServer SFTP connection failed: ${err?.message || String(err)}` })
+    }
   })
 }
 

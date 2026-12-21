@@ -77,7 +77,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted, onBeforeUnmount, watch } from 'vue'
+import { ref, onMounted, onBeforeUnmount, watch, nextTick } from 'vue'
 import '@xterm/xterm/css/xterm.css'
 import { notification } from 'ant-design-vue'
 import { userConfigStore, remoteApplyGuard } from '@/services/userConfigStoreService'
@@ -99,9 +99,19 @@ const userConfig = ref({
 
 const keywordHighlightConfigLoading = ref(false)
 
+// True while loadSavedConfig assigns the loaded values, so the deep watcher below
+// does not write them straight back to storage.
+let isLoadingConfig = false
+// False until the stored config has been read once. Saving before that would write
+// the form defaults over the stored config. A later reload (sync or reopening the
+// page) retries the read.
+let hasLoadedConfig = false
+
 const loadSavedConfig = async () => {
+  isLoadingConfig = true
   try {
-    const savedConfig = await userConfigStore.getConfig()
+    const savedConfig = await userConfigStore.getConfig({ strict: true })
+    hasLoadedConfig = true
     if (savedConfig) {
       userConfig.value = {
         ...userConfig.value,
@@ -115,10 +125,15 @@ const loadSavedConfig = async () => {
       message: t('user.loadConfigFailed'),
       description: t('user.loadConfigFailedDescription')
     })
+  } finally {
+    await nextTick()
+    isLoadingConfig = false
   }
 }
 
-const saveConfig = async () => {
+// Resolves to false when nothing was stored (config not loaded yet, or the save failed).
+const saveConfig = async (): Promise<boolean> => {
+  if (!hasLoadedConfig) return false
   try {
     const configToStore = {
       autoCompleteStatus: userConfig.value.autoCompleteStatus,
@@ -130,19 +145,21 @@ const saveConfig = async () => {
     }
 
     await userConfigStore.saveConfig(configToStore)
+    return true
   } catch (error) {
     logger.error('Failed to save config', { error: error })
     notification.error({
       message: t('user.error'),
       description: t('user.saveConfigFailedDescription')
     })
+    return false
   }
 }
 
 watch(
   () => userConfig.value,
   async (newValue, oldValue) => {
-    if (remoteApplyGuard.isApplying) return
+    if (remoteApplyGuard.isApplying || isLoadingConfig) return
     if (oldValue && newValue.aliasStatus !== oldValue.aliasStatus) {
       return
     }
@@ -182,10 +199,15 @@ const handleSwitchChange = async (value) => {
 
 const handleAliasStatusChange = async (checked) => {
   const newValue = checked ? 1 : 2
+  const previousValue = userConfig.value.aliasStatus
   userConfig.value.aliasStatus = newValue
 
   try {
-    await saveConfig()
+    if (!(await saveConfig())) {
+      // Nothing was stored, so restore the switch and do not announce the change.
+      userConfig.value.aliasStatus = previousValue
+      return
+    }
     eventBus.emit('aliasStatusChanged', newValue)
 
     const status = checked ? ExtensionStatus.ENABLED : ExtensionStatus.DISABLED
@@ -235,10 +257,10 @@ const openKeywordHighlightConfig = async () => {
   width: 100%;
   height: 100%;
   background-color: var(--bg-color);
-  border-radius: 6px;
+  border-radius: var(--radius-md);
   overflow: hidden;
   padding: 4px;
-  box-shadow: 0 4px 10px rgba(0, 0, 0, 0.15);
+  box-shadow: var(--shadow-md);
   color: var(--text-color);
 }
 
@@ -291,25 +313,17 @@ const openKeywordHighlightConfig = async () => {
 }
 
 .custom-form :deep(.ant-badge-status-success .ant-badge-status-dot) {
-  background-color: #52c41a !important;
-  box-shadow: 0 0 0 2px rgba(82, 196, 26, 0.1);
+  background-color: var(--success-color) !important;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--success-color) 10%, transparent);
 }
 
 .custom-form :deep(.ant-badge-status-error .ant-badge-status-dot) {
-  background-color: #ff4d4f !important;
-  box-shadow: 0 0 0 2px rgba(255, 77, 79, 0.1);
+  background-color: var(--error-color) !important;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--error-color) 10%, transparent);
 }
 
 .custom-form :deep(.ant-badge-status-text) {
   color: var(--text-color);
-}
-
-.custom-form :deep(.ant-switch) {
-  background-color: var(--bg-color-switch);
-}
-
-.custom-form :deep(.ant-switch.ant-switch-checked) {
-  background: #1890ff !important;
 }
 
 .custom-form :deep(.ant-radio-wrapper) {
@@ -317,11 +331,11 @@ const openKeywordHighlightConfig = async () => {
 }
 
 .custom-form :deep(.ant-form-item-explain-error) {
-  color: #ff4d4f;
+  color: var(--error-color);
 }
 
 .custom-form :deep(.ant-form-item-required::before) {
-  color: #ff4d4f;
+  color: var(--error-color);
 }
 
 .user_my-ant-form-item {
@@ -369,7 +383,7 @@ const openKeywordHighlightConfig = async () => {
 }
 
 .label-text {
-  font-size: 20px;
+  font-size: var(--font-size-xl);
   font-weight: bold;
   line-height: 1.3;
 }
@@ -385,7 +399,7 @@ const openKeywordHighlightConfig = async () => {
   color: var(--text-color) !important;
   border: none !important;
   box-shadow: none !important;
-  transition: background 0.2s;
+  transition: background var(--motion-duration-base) var(--motion-ease);
 }
 
 .keyword-highlight-config-btn:hover,
@@ -396,14 +410,14 @@ const openKeywordHighlightConfig = async () => {
 
 .theme-light .keyword-highlight-config-btn {
   background-color: #e2e8f0 !important;
-  border-color: #e2e8f0 !important;
-  color: #0f172a !important;
+  border-color: var(--border-color) !important;
+  color: var(--text-color) !important;
 }
 
 .theme-light .keyword-highlight-config-btn:hover,
 .theme-light .keyword-highlight-config-btn:focus {
   background-color: #cbd5e1 !important;
   border-color: #cbd5e1 !important;
-  color: #0f172a !important;
+  color: var(--text-color) !important;
 }
 </style>

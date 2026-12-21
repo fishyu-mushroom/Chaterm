@@ -7,8 +7,10 @@ import {
   getWorkspaceState,
   getAllExtensionState,
   updateApiConfiguration,
-  resetExtensionState
+  resetExtensionState,
+  getUserConfig
 } from '../state'
+import { userConfigStore } from '@/store/userConfigStore'
 import { storageContext } from '../storage-context'
 import { DEFAULT_CHAT_SETTINGS } from '@shared/ChatSettings'
 import { ApiProvider } from '@shared/api'
@@ -112,6 +114,18 @@ describe('State Management', () => {
       expect(storageContext.secrets.store).toHaveBeenCalledWith('apiKey', 'testKey')
     })
 
+    test('storeSecret should strip invisible characters from the stored value', async () => {
+      const storeSpy = vi.spyOn(storageContext.secrets, 'store').mockResolvedValue(undefined)
+      const deleteSpy = vi.spyOn(storageContext.secrets, 'delete').mockResolvedValue(undefined)
+
+      await storeSecret('openAiApiKey', '\uFEFFsk-test\u200B ')
+      expect(storeSpy).toHaveBeenCalledWith('openAiApiKey', 'sk-test')
+
+      // A value made only of invisible characters counts as empty
+      await storeSecret('openAiApiKey', '\uFEFF\u200B')
+      expect(deleteSpy).toHaveBeenCalledWith('openAiApiKey')
+    })
+
     test('storeSecret should call storageContext.secrets.delete when value is not provided', async () => {
       // Get data before change
       const beforeValue = 'existingApiKey'
@@ -193,6 +207,27 @@ describe('State Management', () => {
       expect(state.apiConfiguration.apiModelId).toBe('claude-2')
       expect(state.chatSettings).toEqual(DEFAULT_CHAT_SETTINGS)
       // ... add more assertions for other parts of the state
+    })
+
+    test('should expose endpoints bound to individual OpenAI Compatible models', async () => {
+      const configs = { 'model-a': { baseUrl: 'https://provider-a.example.com/v1', apiKey: 'key-a', apiFormat: 'responses' } }
+      ;(storageContext.globalState.get as any).mockResolvedValue(undefined)
+      ;(storageContext.workspaceState.get as any).mockResolvedValue(undefined)
+      ;(storageContext.secrets.get as any).mockImplementation(async (key) => (key === 'openAiModelConfigs' ? JSON.stringify(configs) : undefined))
+
+      const state = await getAllExtensionState()
+
+      expect(state.apiConfiguration.openAiModelConfigs).toEqual(configs)
+    })
+
+    test.each(['not json', '["model-a"]', 'null'])('should ignore malformed OpenAI model endpoints: %s', async (raw) => {
+      ;(storageContext.globalState.get as any).mockResolvedValue(undefined)
+      ;(storageContext.workspaceState.get as any).mockResolvedValue(undefined)
+      ;(storageContext.secrets.get as any).mockImplementation(async (key) => (key === 'openAiModelConfigs' ? raw : undefined))
+
+      const state = await getAllExtensionState()
+
+      expect(state.apiConfiguration.openAiModelConfigs).toEqual({})
     })
 
     test('should default to openrouter if apiProvider and apiKey are not present', async () => {
@@ -359,6 +394,24 @@ describe('State Management', () => {
       // Check that update was called with undefined for each workspace key
       expect(storageContext.workspaceState.update).toHaveBeenCalledWith('localClineRulesToggles', undefined)
       expect(storageContext.workspaceState.update).toHaveBeenCalledWith('someWorkspaceKey', undefined)
+    })
+  })
+
+  describe('getUserConfig', () => {
+    const withStoredLanguage = (language: string) =>
+      vi.mocked(userConfigStore).mockReturnValueOnce({ getUserConfig: { language, fontSize: 12 } } as unknown as ReturnType<typeof userConfigStore>)
+
+    test('keeps an explicit language and the other fields', async () => {
+      withStoredLanguage('en-US')
+
+      expect(await getUserConfig()).toEqual({ language: 'en-US', fontSize: 12 })
+    })
+
+    test('resolves the follow-system sentinel to a real locale', async () => {
+      vi.spyOn(navigator, 'language', 'get').mockReturnValue('ja-JP')
+      withStoredLanguage('system')
+
+      expect((await getUserConfig()).language).toBe('ja-JP')
     })
   })
 })

@@ -1,11 +1,14 @@
 // jumpserver-client.ts
 import { Client, ConnectConfig } from 'ssh2'
 // import * as fs from 'fs'
-import { Asset, parseJumpserverOutput } from './parser'
+import { Asset, getJumpServerAssetKey, hasAssetListPrompt, parseJumpserverOutput } from './parser'
 
 import { getPackageInfo } from './connectionManager'
 import { jumpserverConnections } from './state'
+import { JUMPSERVER_MENU_PTY } from './constants'
 import { LEGACY_ALGORITHMS } from '../algorithms'
+import { createJumpHostTunnel } from '../jumpHost'
+import type { JumpHostAuth, JumpHostTunnel } from '../jumpHost'
 const logger = createLogger('jumpserver')
 
 // interface ServerInfo {
@@ -22,6 +25,8 @@ interface JumpServerConfig {
   passphrase?: string
   connIdentToken?: string
   jumpserverUuid?: string
+  // Resolved auth of the jump host (ProxyJump) used to reach the bastion.
+  jumpHostAuth?: JumpHostAuth
 }
 
 interface KeyboardInteractiveHandler {
@@ -50,7 +55,7 @@ class JumpServerClient {
 
   private async connectViaExisting(conn: Client): Promise<void> {
     return new Promise((resolve, reject) => {
-      conn.shell((err, stream) => {
+      conn.shell(JUMPSERVER_MENU_PTY, (err, stream) => {
         if (err) {
           return reject(new Error(`Failed to open shell on existing connection: ${err.message}`))
         }
@@ -62,7 +67,7 @@ class JumpServerClient {
           const chunk = data.toString().replace(ansiRegex, '')
           this.outputBuffer += chunk
 
-          if (this.dataResolve && (this.outputBuffer.includes('[Host]>') || this.outputBuffer.includes('Opt>'))) {
+          if (this.dataResolve && (hasAssetListPrompt(this.outputBuffer) || this.outputBuffer.includes('Opt>'))) {
             this.dataResolve(this.outputBuffer)
             this.outputBuffer = ''
             this.dataResolve = null
@@ -123,6 +128,14 @@ class JumpServerClient {
       }
     }
 
+    let jumpTunnel: JumpHostTunnel | undefined
+    if (this.config.jumpHostAuth) {
+      jumpTunnel = await createJumpHostTunnel(this.config.jumpHostAuth, this.config.host, this.config.port || 22)
+    }
+    const tearDownJump = () => {
+      jumpTunnel?.jumpClient.end()
+    }
+
     return new Promise((resolve, reject) => {
       const connectConfig: ConnectConfig = {
         host: this.config.host,
@@ -147,10 +160,18 @@ class JumpServerClient {
       } else if (this.config.password) {
         connectConfig.password = this.config.password
       } else {
+        tearDownJump()
         return reject(new Error('Missing authentication info: private key or password required'))
       }
 
+      if (jumpTunnel) {
+        connectConfig.sock = jumpTunnel.sock
+      }
+
       this.conn = new Client()
+      // Tear down the jump connection together with the bastion connection.
+      this.conn.once('close', tearDownJump)
+      this.conn.once('error', tearDownJump)
 
       // Handle keyboard-interactive authentication for 2FA
       this.conn.on('keyboard-interactive', (_name, _instructions, _instructionsLang, prompts, finish) => {
@@ -181,7 +202,7 @@ class JumpServerClient {
           this.authResultCallback(true)
         }
 
-        this.conn!.shell((err, stream) => {
+        this.conn!.shell(JUMPSERVER_MENU_PTY, (err, stream) => {
           if (err) {
             return reject(err)
           }
@@ -194,7 +215,7 @@ class JumpServerClient {
             this.outputBuffer += chunk
 
             // If there's a waiting command, check if it's finished
-            if (this.dataResolve && (this.outputBuffer.includes('[Host]>') || this.outputBuffer.includes('Opt>'))) {
+            if (this.dataResolve && (hasAssetListPrompt(this.outputBuffer) || this.outputBuffer.includes('Opt>'))) {
               logger.debug('Command end marker detected', { event: 'jumpserver.asset.command.done', bufferLength: this.outputBuffer.length })
               this.dataResolve(this.outputBuffer)
               this.outputBuffer = '' // Clear buffer
@@ -246,7 +267,13 @@ class JumpServerClient {
         reject(err)
       })
 
-      this.conn.connect(connectConfig)
+      try {
+        this.conn.connect(connectConfig)
+      } catch (err) {
+        // ssh2 can throw synchronously (e.g. key parsing) before it emits any event.
+        tearDownJump()
+        reject(err)
+      }
     })
   }
 
@@ -298,7 +325,7 @@ class JumpServerClient {
     }
 
     const allAssets: Asset[] = []
-    const seenAssetAddresses = new Set<string>()
+    const seenAssetKeys = new Set<string>()
 
     logger.debug('Fetching first page of assets', { event: 'jumpserver.asset.fetch.page', page: 1 })
     // Get first page
@@ -313,9 +340,9 @@ class JumpServerClient {
     })
 
     pageAssets.forEach((asset) => {
-      if (!seenAssetAddresses.has(asset.address)) {
+      if (!seenAssetKeys.has(getJumpServerAssetKey(asset))) {
         allAssets.push(asset)
-        seenAssetAddresses.add(asset.address)
+        seenAssetKeys.add(getJumpServerAssetKey(asset))
       }
     })
 
@@ -413,9 +440,9 @@ class JumpServerClient {
 
       let newAssetsAdded = false
       newPageAssets.forEach((asset) => {
-        if (!seenAssetAddresses.has(asset.address)) {
+        if (!seenAssetKeys.has(getJumpServerAssetKey(asset))) {
           allAssets.push(asset)
-          seenAssetAddresses.add(asset.address)
+          seenAssetKeys.add(getJumpServerAssetKey(asset))
           newAssetsAdded = true
         }
       })

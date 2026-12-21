@@ -1,6 +1,7 @@
 import {
   DEFAULT_CHAT_SETTINGS,
   DEFAULT_AUTO_APPROVAL_SETTINGS,
+  parseModelEndpointConfigs,
   type ApiConfiguration,
   type ApiProvider,
   type BedrockModelId,
@@ -13,8 +14,10 @@ import {
 } from './shared'
 import { GlobalStateKey, SecretKey } from './state-keys'
 import { storageContext } from './storage-context'
+import { sanitizeSecret } from './sanitize-secret'
 import { getUserInfo } from '@/utils/permission'
 import { userConfigStore } from '@/store/userConfigStore'
+import { resolveAppliedLanguage } from '@/utils/languageUtils'
 import { markSyncMetaDirty } from '@/services/configSyncManager'
 
 // global
@@ -68,7 +71,8 @@ export async function getGlobalState(key: GlobalStateKey) {
 
 // secrets
 
-export async function storeSecret(key: SecretKey, value?: string) {
+export async function storeSecret(key: SecretKey, rawValue?: string) {
+  const value = rawValue && sanitizeSecret(rawValue)
   if (value) {
     await storageContext.secrets.store(key, value)
   } else {
@@ -113,6 +117,7 @@ export async function getAllExtensionState() {
     openAiApiKey,
     openAiModelId,
     openAiModelInfo,
+    openAiModelConfigsRaw,
     //openAiHeaders,
     ollamaModelId,
     ollamaBaseUrl,
@@ -126,6 +131,7 @@ export async function getAllExtensionState() {
     anthropicApiKey,
     anthropicBaseUrl,
     anthropicModelId,
+    anthropicModelConfigsRaw,
     //requestyApiKey,
     //requestyModelId,
     //requestyModelInfo,
@@ -163,12 +169,15 @@ export async function getAllExtensionState() {
     previousModeAwsBedrockCustomModelBaseId,
     //qwenApiLine,
     liteLlmApiKey,
+    liteLlmModelConfigsRaw,
     telemetrySetting,
     //asksageApiKey,
     //asksageApiUrl,
     //xaiApiKey,
     thinkingBudgetTokens,
     reasoningEffort,
+    chatReasoningEffort,
+    chatFastMode,
     //sambanovaApiKey,
     //planActSeparateModelsSettingRaw,
     favoritedModelIds,
@@ -203,6 +212,7 @@ export async function getAllExtensionState() {
     getSecret('openAiApiKey') as Promise<string | undefined>,
     getGlobalState('openAiModelId') as Promise<string | undefined>,
     getGlobalState('openAiModelInfo') as Promise<Record<string, unknown> | undefined>,
+    getSecret('openAiModelConfigs') as Promise<string | undefined>,
     //getGlobalState('openAiHeaders') as Promise<Record<string, string> | undefined>,
     getGlobalState('ollamaModelId') as Promise<string | undefined>,
     getGlobalState('ollamaBaseUrl') as Promise<string | undefined>,
@@ -216,6 +226,7 @@ export async function getAllExtensionState() {
     getSecret('anthropicApiKey') as Promise<string | undefined>,
     getGlobalState('anthropicBaseUrl') as Promise<string | undefined>,
     getGlobalState('anthropicModelId') as Promise<string | undefined>,
+    getSecret('anthropicModelConfigs') as Promise<string | undefined>,
     //getSecret('requestyApiKey') as Promise<string | undefined>,
     //getGlobalState('requestyModelId') as Promise<string | undefined>,
     //getGlobalState('requestyModelInfo') as Promise<ModelInfo | undefined>,
@@ -253,12 +264,15 @@ export async function getAllExtensionState() {
     getGlobalState('previousModeAwsBedrockCustomModelBaseId') as Promise<BedrockModelId | undefined>,
     //getGlobalState('qwenApiLine') as Promise<string | undefined>,
     getSecret('liteLlmApiKey') as Promise<string | undefined>,
+    getSecret('liteLlmModelConfigs') as Promise<string | undefined>,
     getGlobalState('telemetrySetting') as Promise<TelemetrySetting | undefined>,
     //getSecret('asksageApiKey') as Promise<string | undefined>,
     //getGlobalState('asksageApiUrl') as Promise<string | undefined>,
     //getSecret('xaiApiKey') as Promise<string | undefined>,
     getGlobalState('thinkingBudgetTokens') as Promise<number | undefined>,
     getGlobalState('reasoningEffort') as Promise<string | undefined>,
+    getGlobalState('chatReasoningEffort') as Promise<string | undefined>,
+    getGlobalState('chatFastMode') as Promise<boolean | undefined>,
     //getSecret('sambanovaApiKey') as Promise<string | undefined>,
     //getGlobalState('planActSeparateModelsSetting') as Promise<boolean | undefined>,
     getGlobalState('favoritedModelIds') as Promise<string[] | undefined>,
@@ -353,6 +367,7 @@ export async function getAllExtensionState() {
       openAiApiKey,
       openAiModelId,
       openAiModelInfo,
+      openAiModelConfigs: parseModelEndpointConfigs(openAiModelConfigsRaw),
       //openAiHeaders: openAiHeaders || {},
       ollamaModelId,
       ollamaBaseUrl,
@@ -367,6 +382,7 @@ export async function getAllExtensionState() {
       anthropicApiKey,
       anthropicBaseUrl,
       anthropicModelId,
+      anthropicModelConfigs: parseModelEndpointConfigs(anthropicModelConfigsRaw),
       //requestyApiKey,
       //requestyModelId,
       //requestyModelInfo,
@@ -384,10 +400,13 @@ export async function getAllExtensionState() {
       o3MiniReasoningEffort,
       thinkingBudgetTokens,
       reasoningEffort,
+      chatReasoningEffort,
+      chatFastMode,
       liteLlmBaseUrl,
       liteLlmModelId,
       //liteLlmModelInfo,
       liteLlmApiKey,
+      liteLlmModelConfigs: parseModelEndpointConfigs(liteLlmModelConfigsRaw),
       //fireworksApiKey,
       //fireworksModelId,
       //fireworksModelMaxCompletionTokens,
@@ -547,16 +566,19 @@ export async function resetExtensionState() {
     'awsSecretKey',
     'awsSessionToken',
     'openAiApiKey',
+    'openAiModelConfigs',
     'geminiApiKey',
     'openAiNativeApiKey',
     'deepSeekApiKey',
     'anthropicApiKey',
+    'anthropicModelConfigs',
     'requestyApiKey',
     'togetherApiKey',
     'qwenApiKey',
     'doubaoApiKey',
     'mistralApiKey',
     'liteLlmApiKey',
+    'liteLlmModelConfigs',
     'fireworksApiKey',
     'asksageApiKey',
     'xaiApiKey',
@@ -588,5 +610,9 @@ export async function getUserConfig(): Promise<any> {
   const store = userConfigStore()
   // Return the actual config object from the getter
   // Clone the object to avoid serialization issues when passing to main process
-  return JSON.parse(JSON.stringify(store.getUserConfig))
+  const config = JSON.parse(JSON.stringify(store.getUserConfig))
+  // The main process looks translations up by locale, so hand it the locale in
+  // use instead of the "follow system" sentinel.
+  config.language = resolveAppliedLanguage(config.language)
+  return config
 }

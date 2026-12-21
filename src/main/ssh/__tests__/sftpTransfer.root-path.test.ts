@@ -61,6 +61,10 @@ const setupModule = async (localPath: typeof path = path) => {
     createProxySocket: vi.fn()
   }))
 
+  vi.doMock('../jumpHostResolver', () => ({
+    createJumpHostTunnelByUuid: vi.fn()
+  }))
+
   vi.doMock('../algorithms', () => ({
     getAlgorithmsByAssetType: vi.fn()
   }))
@@ -135,6 +139,42 @@ describe('sftpTransfer root path', () => {
     expect(result).toEqual({ status: 'success', remotePath: '/tmp/a file.txt' })
     expect(sftp.createWriteStream).toHaveBeenCalledWith('/tmp/a file.txt', { flags: 'w' })
     expect(Buffer.concat(chunks).toString('utf8')).toBe(content)
+  })
+  it('reads a remote file as base64 and rejects files over the preview limit', async () => {
+    const { registerFileSystemHandlers, READ_FILE_MAX_BYTES } = await setupModule()
+    const { getSftpConnection } = await import('../sshHandle')
+    const content = Buffer.from([0x89, 0x50, 0x4e, 0x47])
+    const sizes: Record<string, number> = { '.': 0, '/tmp/plot.png': content.length, '/tmp/huge.png': READ_FILE_MAX_BYTES + 1 }
+    const sftp = {
+      stat: vi.fn((p: string, cb: (err: Error | null, st?: any) => void) =>
+        p in sizes ? cb(null, { size: sizes[p] }) : cb(new Error('No such file'))
+      ),
+      readFile: vi.fn((_path: string, cb: (err: Error | null, data?: Buffer) => void) => cb(null, content))
+    }
+
+    vi.mocked(getSftpConnection).mockReturnValue(sftp)
+    registerFileSystemHandlers()
+    const readHandler = sshState.ipcHandlers.get('ssh:sftp:read-file')
+
+    expect(await readHandler({}, { id: 'remote-id', remotePath: '/tmp/plot.png' })).toEqual({
+      status: 'success',
+      base64: content.toString('base64'),
+      size: content.length
+    })
+
+    expect(await readHandler({}, { id: 'remote-id', remotePath: '/tmp/huge.png' })).toMatchObject({ status: 'error', code: 'too_large' })
+    expect(sftp.readFile).toHaveBeenCalledTimes(1)
+
+    expect(await readHandler({}, { id: 'remote-id', remotePath: '/tmp/missing.png' })).toEqual({ status: 'error', message: 'No such file' })
+    expect(await readHandler({}, { id: '', remotePath: '/tmp/plot.png' })).toEqual({ status: 'error', message: 'missing id or remotePath' })
+    expect(await readHandler({}, { id: 'remote-id' })).toEqual({ status: 'error', message: 'missing id or remotePath' })
+
+    // A server that omits the size attribute still returns the file
+    sftp.stat.mockImplementation((_p: string, cb: (err: Error | null, st?: any) => void) => cb(null, {}))
+    expect(await readHandler({}, { id: 'remote-id', remotePath: '/tmp/plot.png' })).toMatchObject({ status: 'success', size: content.length })
+
+    sftp.readFile.mockImplementationOnce((_path: string, cb: (err: Error | null) => void) => cb(new Error('Permission denied')))
+    expect(await readHandler({}, { id: 'remote-id', remotePath: '/tmp/plot.png' })).toEqual({ status: 'error', message: 'Permission denied' })
   })
   it('formats remote SFTP modified times in local time', async () => {
     process.env.TZ = 'Asia/Shanghai'
@@ -514,5 +554,133 @@ describe('sftpTransfer root path', () => {
     } finally {
       fs.rmSync(root, { recursive: true, force: true })
     }
+  })
+
+  it('opens the SFTP-owned JumpServer connection through the configured jump host', async () => {
+    const { connectSftpNew } = await setupModule()
+    const { Client } = await import('ssh2')
+    const { createJumpHostTunnelByUuid } = await import('../jumpHostResolver')
+    const { EventEmitter } = await import('node:events')
+
+    const conn = Object.assign(new EventEmitter(), { connect: vi.fn(), end: vi.fn() })
+    vi.mocked(Client).mockImplementation(function () {
+      return conn
+    } as any)
+    const tunnel = { sock: { tunnel: true }, jumpClient: { end: vi.fn() } }
+    vi.mocked(createJumpHostTunnelByUuid).mockResolvedValue(tunnel as any)
+
+    const pending = connectSftpNew(
+      {},
+      {
+        id: 'files-left',
+        sshType: 'jumpserver',
+        host: '10.1.1.1',
+        username: 'ops',
+        password: 'secret',
+        jumpHostUuid: 'jump-uuid'
+      }
+    )
+    await vi.waitFor(() => expect(conn.connect).toHaveBeenCalledTimes(1))
+
+    expect(createJumpHostTunnelByUuid).toHaveBeenCalledWith('jump-uuid', '10.1.1.1', 22)
+    expect(conn.connect.mock.calls[0][0].sock).toBe(tunnel.sock)
+
+    conn.emit('error', new Error('handshake failed'))
+    await expect(pending).resolves.toEqual({ status: 'error', message: 'JumpServer SFTP connection failed: handshake failed' })
+    expect(tunnel.jumpClient.end).toHaveBeenCalledTimes(1)
+  })
+
+  const setupJumpHostSftp = async () => {
+    const mod = await setupModule()
+    const { Client } = await import('ssh2')
+    const { createJumpHostTunnelByUuid } = await import('../jumpHostResolver')
+    const { EventEmitter } = await import('node:events')
+
+    const conn = Object.assign(new EventEmitter(), { connect: vi.fn(), end: vi.fn() })
+    vi.mocked(Client).mockImplementation(function () {
+      return conn
+    } as any)
+    const tunnel = { sock: { tunnel: true }, jumpClient: { end: vi.fn() } }
+    let resolveTunnel: (value: unknown) => void = () => {}
+    vi.mocked(createJumpHostTunnelByUuid).mockReturnValue(
+      new Promise((resolve) => {
+        resolveTunnel = resolve
+      }) as any
+    )
+    const info = {
+      id: 'files-left',
+      sshType: 'jumpserver',
+      host: '10.1.1.1',
+      username: 'ops',
+      password: 'secret',
+      jumpHostUuid: 'jump-uuid',
+      sftpRequestId: 'req-1'
+    }
+    return { ...mod, conn, tunnel, info, createJumpHostTunnelByUuid, resolveTunnel: () => resolveTunnel(tunnel) }
+  }
+
+  it('closes the jump tunnel and skips connecting when the SFTP request is cancelled during tunnel setup', async () => {
+    const { connectSftpNew, registerFileSystemHandlers, conn, tunnel, info, createJumpHostTunnelByUuid, resolveTunnel } = await setupJumpHostSftp()
+    registerFileSystemHandlers()
+
+    const pending = connectSftpNew({}, info)
+    await vi.waitFor(() => expect(createJumpHostTunnelByUuid).toHaveBeenCalledTimes(1))
+    await expect(sshState.ipcHandlers.get('ssh:sftp:cancel')({}, { id: 'files-left', requestId: 'req-1' })).resolves.toMatchObject({
+      status: 'cancelled'
+    })
+    resolveTunnel()
+
+    await expect(pending).resolves.toEqual({ status: 'cancelled', message: 'cancelled' })
+    expect(tunnel.jumpClient.end).toHaveBeenCalledTimes(1)
+    expect(conn.connect).not.toHaveBeenCalled()
+    // The cancelled request cleared its own pending record.
+    await expect(sshState.ipcHandlers.get('ssh:sftp:cancel')({}, { id: 'files-left' })).resolves.toMatchObject({ status: 'noop' })
+  })
+
+  it('closes the jump tunnel when the SFTP panel is closed during tunnel setup', async () => {
+    const { connectSftpNew, closeSftpOnly, conn, tunnel, info, createJumpHostTunnelByUuid, resolveTunnel } = await setupJumpHostSftp()
+
+    const pending = connectSftpNew({}, info)
+    await vi.waitFor(() => expect(createJumpHostTunnelByUuid).toHaveBeenCalledTimes(1))
+    await closeSftpOnly('files-left')
+    resolveTunnel()
+
+    await expect(pending).resolves.toEqual({ status: 'cancelled', message: 'cancelled' })
+    expect(tunnel.jumpClient.end).toHaveBeenCalledTimes(1)
+    expect(conn.connect).not.toHaveBeenCalled()
+  })
+
+  it('closes the jump tunnel when the SFTP request is superseded during tunnel setup', async () => {
+    const { connectSftpNew, registerFileSystemHandlers, conn, tunnel, info, createJumpHostTunnelByUuid, resolveTunnel } = await setupJumpHostSftp()
+    registerFileSystemHandlers()
+
+    const pending = connectSftpNew({}, info)
+    await vi.waitFor(() => expect(createJumpHostTunnelByUuid).toHaveBeenCalledTimes(1))
+    // A newer request for the same panel takes over the pending slot.
+    const newer = connectSftpNew({}, { ...info, sftpRequestId: 'req-2' })
+    resolveTunnel()
+
+    await expect(pending).resolves.toEqual({ status: 'cancelled', message: 'cancelled' })
+    expect(tunnel.jumpClient.end).toHaveBeenCalledTimes(1)
+    // The newer request keeps its pending record and goes on to connect.
+    await vi.waitFor(() => expect(conn.connect).toHaveBeenCalledTimes(1))
+    await expect(sshState.ipcHandlers.get('ssh:sftp:cancel')({}, { id: 'files-left', requestId: 'req-2' })).resolves.toMatchObject({
+      status: 'cancelled'
+    })
+    conn.emit('error', new Error('cancelled'))
+    await expect(newer).resolves.toMatchObject({ status: 'error' })
+  })
+
+  it('closes the jump tunnel when the bastion connect throws synchronously', async () => {
+    const { connectSftpNew, conn, tunnel, info, resolveTunnel } = await setupJumpHostSftp()
+    conn.connect.mockImplementation(() => {
+      throw new Error('Cannot parse privateKey')
+    })
+
+    const pending = connectSftpNew({}, info)
+    resolveTunnel()
+
+    await expect(pending).resolves.toEqual({ status: 'error', message: 'JumpServer SFTP connection failed: Cannot parse privateKey' })
+    expect(tunnel.jumpClient.end).toHaveBeenCalledTimes(1)
   })
 })

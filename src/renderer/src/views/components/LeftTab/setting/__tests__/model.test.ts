@@ -21,13 +21,16 @@ import { flushPromises, mount, VueWrapper } from '@vue/test-utils'
 import { nextTick } from 'vue'
 import { createPinia, setActivePinia } from 'pinia'
 import ModelComponent from '../model.vue'
-import { notification } from 'ant-design-vue'
+import { message, notification } from 'ant-design-vue'
 import eventBus from '@/utils/eventBus'
 import { updateGlobalState, getGlobalState, getSecret, storeSecret, getAllExtensionState } from '@renderer/agent/storage/state'
 import { getUser } from '@api/user/user'
 
 // Mock ant-design-vue components
 vi.mock('ant-design-vue', () => ({
+  message: {
+    success: vi.fn()
+  },
   notification: {
     success: vi.fn(),
     error: vi.fn()
@@ -79,6 +82,7 @@ const mockTranslations: Record<string, string> = {
   'user.checkFailMessage': 'Check failed',
   'user.checkFailDescriptionDefault': 'API configuration is invalid',
   'user.addModelExistError': 'Model already exists',
+  'user.addModelExistUseDisplayName': 'Model already exists, enter another display name',
   'user.addModelSuccess': 'Model added successfully',
   'user.saveBedrockConfigFailed': 'Failed to save Bedrock configuration',
   'user.saveLiteLlmConfigFailed': 'Failed to save LiteLLM configuration',
@@ -1070,7 +1074,40 @@ describe('Model Component', () => {
       expect(mockWindowApi.fetchProviderModels).toHaveBeenCalledWith({ apiProvider: p.provider, ...p.payload })
       expect(vm[p.modelsRef]).toEqual(['model-a', 'model-b'])
       expect(vm[p.loadingRef]).toBe(false)
-      expect(notification.success).toHaveBeenCalledWith({ message: 'user.fetchModelsSuccessMessage', duration: 3 })
+      expect(message.success).toHaveBeenCalledWith('user.fetchModelsSuccessMessage', 3)
+    })
+
+    it('lists installed Ollama models with their size and the memory used by loaded ones', async () => {
+      const vm = wrapper.vm as any
+      vm.addModelSwitch = true
+      mockWindowApi.fetchProviderModels.mockResolvedValue({
+        models: ['llama3.1:8b', 'qwen2.5:7b'],
+        details: [
+          { name: 'llama3.1:8b', sizeBytes: 500 * 1024 ** 2 },
+          { name: 'qwen2.5:7b', sizeBytes: 4.5 * 1024 ** 3, parameterSize: '7.6B', quantization: 'Q4_K_M', loadedBytes: 6 * 1024 ** 3 }
+        ]
+      })
+
+      await vm.handleFetchModels('ollama')
+      await nextTick()
+
+      const rows = wrapper.findAll('.local-model-detail-row')
+      expect(rows).toHaveLength(2)
+      expect(rows[0].find('.local-model-meta').text()).toBe('500 MB')
+      expect(rows[0].find('.local-model-loaded').exists()).toBe(false)
+      expect(rows[1].find('.local-model-meta').text()).toBe('7.6B · Q4_K_M · 4.5 GB')
+      expect(rows[1].find('.local-model-loaded').exists()).toBe(true)
+    })
+
+    it('hides the installed model list when the provider returns no details', async () => {
+      const vm = wrapper.vm as any
+      vm.addModelSwitch = true
+      mockWindowApi.fetchProviderModels.mockResolvedValue({ models: ['llama3.1:8b'] })
+
+      await vm.handleFetchModels('ollama')
+      await nextTick()
+
+      expect(wrapper.find('.local-model-details').exists()).toBe(false)
     })
 
     it('shows the provider error and keeps the previous list', async () => {
@@ -1087,6 +1124,52 @@ describe('Model Component', () => {
       })
       expect(vm.anthropicModels).toEqual(['kept'])
       expect(vm.fetchLoadingAnthropic).toBe(false)
+    })
+
+    it('strips invisible characters from a pasted API key', async () => {
+      const vm = wrapper.vm as any
+
+      vm.openAiApiKey = '\uFEFFsk-test\u200B'
+      await nextTick()
+
+      expect(vm.openAiApiKey).toBe('sk-test')
+    })
+
+    it('lists models after the API key changed and reports why a rejected key failed', async () => {
+      const vm = wrapper.vm as any
+      vm.anthropicApiKey = 'sk-new'
+      mockWindowApi.fetchProviderModels.mockResolvedValue({ models: [], error: '401 invalid x-api-key' })
+
+      await vm.refreshModelsForKey('anthropic')
+
+      expect(mockWindowApi.fetchProviderModels).toHaveBeenCalledWith(expect.objectContaining({ apiProvider: 'anthropic', anthropicApiKey: 'sk-new' }))
+      expect(notification.error).toHaveBeenCalledWith(expect.objectContaining({ description: '401 invalid x-api-key' }))
+
+      // A successful refresh fills the list without a toast
+      vi.mocked(message.success).mockClear()
+      mockWindowApi.fetchProviderModels.mockResolvedValue({ models: ['claude-a'] })
+      await vm.refreshModelsForKey('anthropic')
+      expect(vm.anthropicModels).toEqual(['claude-a'])
+      expect(message.success).not.toHaveBeenCalled()
+    })
+
+    it('does not list models when the key is unchanged, empty or the base URL is missing', async () => {
+      const vm = wrapper.vm as any
+      mockWindowApi.fetchProviderModels.mockClear()
+
+      vm.deepSeekApiKey = 'sk-same'
+      vm.keyAtFocus = 'sk-same'
+      await vm.refreshModelsForKey('deepseek')
+
+      vm.keyAtFocus = ''
+      vm.anthropicApiKey = ''
+      await vm.refreshModelsForKey('anthropic')
+
+      vm.liteLlmApiKey = 'sk-new'
+      vm.liteLlmBaseUrl = ''
+      await vm.refreshModelsForKey('litellm')
+
+      expect(mockWindowApi.fetchProviderModels).not.toHaveBeenCalled()
     })
 
     it('reports an IPC rejection and resets loading', async () => {
@@ -1235,6 +1318,21 @@ describe('Model Component', () => {
       vm.liteLlmModelId = 'gpt-4'
 
       await vm.handleSave('litellm')
+
+      expect(notification.error).toHaveBeenCalledWith({
+        message: 'Error',
+        description: 'Model already exists, enter another display name',
+        duration: 3
+      })
+    })
+
+    it('does not suggest a display name for providers without per-model endpoints', async () => {
+      const vm = wrapper.vm as any
+      vm.modelOptions = [{ id: 'deepseek-chat', name: 'deepseek-chat', checked: true, type: 'custom', apiProvider: 'deepseek' }]
+      vm.deepSeekApiKey = 'test-key'
+      vm.deepSeekModelId = 'deepseek-chat'
+
+      await vm.handleSave('deepseek')
 
       expect(notification.error).toHaveBeenCalledWith({
         message: 'Error',
@@ -1592,6 +1690,535 @@ describe('Model Component', () => {
           description: 'Failed to save model options'
         })
       }
+    })
+  })
+
+  describe('Per-model endpoints', () => {
+    let secrets: Map<string, string>
+    let globals: Record<string, unknown>
+
+    const storedConfigs = () => JSON.parse(secrets.get('openAiModelConfigs') || '{}')
+
+    const mountWithStorage = async () => {
+      ;(getGlobalState as ReturnType<typeof vi.fn>).mockImplementation(async (key: string) => globals[key] ?? null)
+      ;(getSecret as ReturnType<typeof vi.fn>).mockImplementation(async (key: string) => secrets.get(key))
+      ;(storeSecret as ReturnType<typeof vi.fn>).mockImplementation(async (key: string, value?: string) => {
+        if (value) secrets.set(key, value)
+        else secrets.delete(key)
+      })
+      ;(getUser as ReturnType<typeof vi.fn>).mockResolvedValue({ data: { models: [], llmGatewayAddr: 'https://api.example.com', key: 'k' } })
+
+      wrapper = createWrapper()
+      await nextTick()
+      await waitForMountedAsync()
+      return wrapper.vm as any
+    }
+
+    beforeEach(() => {
+      secrets = new Map()
+      globals = { modelOptions: [] }
+    })
+
+    it('binds the endpoint in the form to the model being added', async () => {
+      const vm = await mountWithStorage()
+      vm.openAiBaseUrl = 'https://provider-a.example.com/v1'
+      vm.openAiApiKey = 'key-a'
+      vm.openAiApiFormat = 'responses'
+      vm.openAiModelId = 'model-a'
+
+      await vm.handleSave('openai')
+
+      expect(storedConfigs()).toEqual({
+        'model-a': { baseUrl: 'https://provider-a.example.com/v1', apiKey: 'key-a', apiFormat: 'responses' }
+      })
+    })
+
+    it('keeps earlier models on their own endpoint when another provider is added', async () => {
+      const vm = await mountWithStorage()
+      vm.openAiBaseUrl = 'https://provider-a.example.com/v1'
+      vm.openAiApiKey = 'key-a'
+      vm.openAiModelId = 'model-a'
+      await vm.handleSave('openai')
+
+      vm.openAiBaseUrl = 'https://provider-b.example.com/v1'
+      vm.openAiApiKey = 'key-b'
+      vm.openAiModelId = 'model-b'
+      await vm.handleSave('openai')
+
+      expect(storedConfigs()).toMatchObject({
+        'model-a': { baseUrl: 'https://provider-a.example.com/v1', apiKey: 'key-a' },
+        'model-b': { baseUrl: 'https://provider-b.example.com/v1', apiKey: 'key-b' }
+      })
+    })
+
+    it('rotates the key for models that share the endpoint being saved', async () => {
+      const vm = await mountWithStorage()
+      vm.openAiBaseUrl = 'https://provider-a.example.com/v1'
+      vm.openAiApiKey = 'old-key'
+      vm.openAiModelId = 'model-a'
+      await vm.handleSave('openai')
+
+      vm.openAiApiKey = 'new-key'
+      vm.openAiModelId = 'model-a2'
+      await vm.handleSave('openai')
+
+      expect(storedConfigs()['model-a'].apiKey).toBe('new-key')
+      expect(storedConfigs()['model-a2'].apiKey).toBe('new-key')
+    })
+
+    it('pins the shared endpoint to models added before per-model endpoints existed', async () => {
+      globals = {
+        modelOptions: [
+          { id: 'legacy', name: 'legacy-model', checked: true, type: 'custom', apiProvider: 'openai' },
+          { id: 'bound', name: 'bound-model', checked: true, type: 'custom', apiProvider: 'openai' },
+          { id: 'lite', name: 'lite-model', checked: true, type: 'custom', apiProvider: 'litellm' }
+        ],
+        openAiBaseUrl: 'https://shared.example.com/v1',
+        openAiModelInfo: { apiFormat: 'responses' }
+      }
+      secrets.set('openAiApiKey', 'shared-key')
+      secrets.set('openAiModelConfigs', JSON.stringify({ 'bound-model': { baseUrl: 'https://bound.example.com/v1', apiKey: 'bound-key' } }))
+
+      await mountWithStorage()
+
+      expect(storedConfigs()).toEqual({
+        'legacy-model': { baseUrl: 'https://shared.example.com/v1', apiKey: 'shared-key', apiFormat: 'responses' },
+        'bound-model': { baseUrl: 'https://bound.example.com/v1', apiKey: 'bound-key' }
+      })
+    })
+
+    it('pins Chat Completions to legacy models when no API format was saved', async () => {
+      globals = {
+        modelOptions: [{ id: 'legacy', name: 'legacy-model', checked: true, type: 'custom', apiProvider: 'openai' }],
+        openAiBaseUrl: 'https://shared.example.com/v1'
+      }
+      secrets.set('openAiApiKey', 'shared-key')
+
+      await mountWithStorage()
+
+      expect(storedConfigs()).toEqual({
+        'legacy-model': { baseUrl: 'https://shared.example.com/v1', apiKey: 'shared-key', apiFormat: 'chat-completions' }
+      })
+    })
+
+    it('binds the endpoint that was in the form when saving started', async () => {
+      const vm = await mountWithStorage()
+      vm.openAiBaseUrl = 'https://provider-a.example.com/v1'
+      vm.openAiApiKey = 'key-a'
+      vm.openAiApiFormat = 'responses'
+      vm.openAiModelId = 'model-a'
+
+      const saving = vm.handleSave('openai')
+      vm.openAiBaseUrl = 'https://edited.example.com/v1'
+      vm.openAiApiKey = 'edited-key'
+      vm.openAiApiFormat = 'chat-completions'
+      await saving
+
+      expect(storedConfigs()).toEqual({
+        'model-a': { baseUrl: 'https://provider-a.example.com/v1', apiKey: 'key-a', apiFormat: 'responses' }
+      })
+      expect(updateGlobalState).toHaveBeenCalledWith('openAiBaseUrl', 'https://provider-a.example.com/v1')
+      expect(storeSecret).toHaveBeenCalledWith('openAiApiKey', 'key-a')
+      expect(updateGlobalState).toHaveBeenCalledWith('openAiModelInfo', { apiFormat: 'responses' })
+    })
+
+    it('does not lose a new binding when a removal overlaps with it', async () => {
+      globals = { modelOptions: [{ id: 'model-a', name: 'model-a', checked: true, type: 'custom', apiProvider: 'openai' }] }
+      secrets.set(
+        'openAiModelConfigs',
+        JSON.stringify({ 'model-a': { baseUrl: 'https://provider-a.example.com/v1', apiKey: 'key-a', apiFormat: 'chat-completions' } })
+      )
+      const vm = await mountWithStorage()
+
+      // Hold the removal's write so the add would read a stale map without serialization.
+      let releaseRemoval: () => void = () => {}
+      let held = false
+      ;(storeSecret as ReturnType<typeof vi.fn>).mockImplementation(async (key: string, value?: string) => {
+        if (key === 'openAiModelConfigs' && !held) {
+          held = true
+          await new Promise<void>((resolve) => {
+            releaseRemoval = resolve
+          })
+        }
+        if (value) secrets.set(key, value)
+        else secrets.delete(key)
+      })
+
+      vm.removeModel(vm.modelOptions.find((m: any) => m.name === 'model-a'))
+      vm.openAiBaseUrl = 'https://provider-b.example.com/v1'
+      vm.openAiApiKey = 'key-b'
+      vm.openAiModelId = 'model-b'
+      const saving = vm.handleSave('openai')
+      await vi.waitFor(() => expect(held).toBe(true))
+      releaseRemoval()
+      await saving
+      await flushPromises()
+
+      expect(storedConfigs()).toEqual({
+        'model-b': { baseUrl: 'https://provider-b.example.com/v1', apiKey: 'key-b', apiFormat: 'chat-completions' }
+      })
+    })
+
+    it('retries the legacy pinning before replacing the shared endpoint', async () => {
+      globals = {
+        modelOptions: [{ id: 'legacy', name: 'legacy-model', checked: true, type: 'custom', apiProvider: 'openai' }],
+        openAiBaseUrl: 'https://shared.example.com/v1'
+      }
+      secrets.set('openAiApiKey', 'shared-key')
+      ;(getGlobalState as ReturnType<typeof vi.fn>).mockImplementation(async (key: string) => globals[key] ?? null)
+      ;(getSecret as ReturnType<typeof vi.fn>).mockImplementation(async (key: string) => secrets.get(key))
+      ;(getUser as ReturnType<typeof vi.fn>).mockResolvedValue({ data: { models: [], llmGatewayAddr: 'https://api.example.com', key: 'k' } })
+      ;(updateGlobalState as ReturnType<typeof vi.fn>).mockImplementation(async (key: string, value: unknown) => {
+        globals[key] = value
+      })
+      // The pinning write on mount fails once.
+      let failNext = true
+      ;(storeSecret as ReturnType<typeof vi.fn>).mockImplementation(async (key: string, value?: string) => {
+        if (key === 'openAiModelConfigs' && failNext) {
+          failNext = false
+          throw new Error('storage unavailable')
+        }
+        if (value) secrets.set(key, value)
+        else secrets.delete(key)
+      })
+      wrapper = createWrapper()
+      await nextTick()
+      await waitForMountedAsync()
+      const vm = wrapper.vm as any
+      expect(secrets.has('openAiModelConfigs')).toBe(false)
+
+      vm.openAiBaseUrl = 'https://provider-b.example.com/v1'
+      vm.openAiApiKey = 'key-b'
+      vm.openAiModelId = 'model-b'
+      await vm.handleSave('openai')
+
+      expect(storedConfigs()).toEqual({
+        'legacy-model': { baseUrl: 'https://shared.example.com/v1', apiKey: 'shared-key', apiFormat: 'chat-completions' },
+        'model-b': { baseUrl: 'https://provider-b.example.com/v1', apiKey: 'key-b', apiFormat: 'chat-completions' }
+      })
+      expect(globals.openAiBaseUrl).toBe('https://provider-b.example.com/v1')
+    })
+
+    it('keeps the shared endpoint and does not add the model while legacy pinning fails', async () => {
+      globals = {
+        modelOptions: [{ id: 'legacy', name: 'legacy-model', checked: true, type: 'custom', apiProvider: 'openai' }],
+        openAiBaseUrl: 'https://shared.example.com/v1'
+      }
+      secrets.set('openAiApiKey', 'shared-key')
+      ;(getGlobalState as ReturnType<typeof vi.fn>).mockImplementation(async (key: string) => globals[key] ?? null)
+      ;(getSecret as ReturnType<typeof vi.fn>).mockImplementation(async (key: string) => secrets.get(key))
+      ;(getUser as ReturnType<typeof vi.fn>).mockResolvedValue({ data: { models: [], llmGatewayAddr: 'https://api.example.com', key: 'k' } })
+      // Every pinning write fails, on mount and on save.
+      ;(storeSecret as ReturnType<typeof vi.fn>).mockImplementation(async (key: string) => {
+        if (key === 'openAiModelConfigs') throw new Error('storage unavailable')
+      })
+      wrapper = createWrapper()
+      await nextTick()
+      await waitForMountedAsync()
+      const vm = wrapper.vm as any
+      vi.mocked(updateGlobalState).mockClear()
+      vi.mocked(storeSecret).mockClear()
+      vi.mocked(notification.error).mockClear()
+      vm.openAiBaseUrl = 'https://provider-b.example.com/v1'
+      vm.openAiApiKey = 'key-b'
+      vm.openAiModelId = 'model-b'
+
+      await vm.handleSave('openai')
+
+      expect(updateGlobalState).not.toHaveBeenCalledWith('openAiBaseUrl', expect.anything())
+      expect(storeSecret).not.toHaveBeenCalledWith('openAiApiKey', expect.anything())
+      expect(notification.error).toHaveBeenCalledWith({ message: 'Error', description: 'Failed to save OpenAI configuration' })
+      expect(vm.modelOptions.some((m: any) => m.name === 'model-b')).toBe(false)
+      expect(notification.success).not.toHaveBeenCalled()
+    })
+
+    it('keeps the binding and the model when the model removal cannot be saved', async () => {
+      globals = { modelOptions: [{ id: 'model-a', name: 'model-a', checked: true, type: 'custom', apiProvider: 'openai' }] }
+      secrets.set('openAiModelConfigs', JSON.stringify({ 'model-a': { baseUrl: 'https://provider-a.example.com/v1', apiKey: 'key-a' } }))
+      const vm = await mountWithStorage()
+      ;(updateGlobalState as ReturnType<typeof vi.fn>).mockRejectedValue(new Error('storage unavailable'))
+
+      await vm.removeModel(vm.modelOptions.find((m: any) => m.name === 'model-a'))
+      await flushPromises()
+
+      expect(storedConfigs()).toEqual({ 'model-a': { baseUrl: 'https://provider-a.example.com/v1', apiKey: 'key-a' } })
+      expect(vm.modelOptions.some((m: any) => m.name === 'model-a')).toBe(true)
+    })
+
+    it('does not write model endpoints when no legacy OpenAI model exists', async () => {
+      globals = { modelOptions: [], openAiBaseUrl: 'https://shared.example.com/v1' }
+      secrets.set('openAiApiKey', 'shared-key')
+
+      await mountWithStorage()
+
+      expect(storeSecret).not.toHaveBeenCalledWith('openAiModelConfigs', expect.anything())
+    })
+
+    it('drops the bound endpoint when the model is removed', async () => {
+      globals = { modelOptions: [{ id: 'model-a', name: 'model-a', checked: true, type: 'custom', apiProvider: 'openai' }] }
+      secrets.set('openAiModelConfigs', JSON.stringify({ 'model-a': { baseUrl: 'https://provider-a.example.com/v1', apiKey: 'key-a' } }))
+      const vm = await mountWithStorage()
+
+      vm.removeModel(vm.modelOptions.find((m: any) => m.name === 'model-a'))
+      await flushPromises()
+
+      expect(secrets.has('openAiModelConfigs')).toBe(false)
+      expect(storeSecret).toHaveBeenCalledWith('openAiModelConfigs', undefined)
+    })
+
+    it('still removes the model when its endpoint cannot be cleaned up', async () => {
+      globals = { modelOptions: [{ id: 'model-a', name: 'model-a', checked: true, type: 'custom', apiProvider: 'openai' }] }
+      const vm = await mountWithStorage()
+      ;(getSecret as ReturnType<typeof vi.fn>).mockRejectedValue(new Error('storage unavailable'))
+
+      vm.removeModel(vm.modelOptions.find((m: any) => m.name === 'model-a'))
+      await flushPromises()
+
+      expect(vm.modelOptions.some((m: any) => m.name === 'model-a')).toBe(false)
+    })
+
+    it('reports a failure to persist the model endpoint', async () => {
+      const vm = await mountWithStorage()
+      ;(storeSecret as ReturnType<typeof vi.fn>).mockImplementation(async (key: string) => {
+        if (key === 'openAiModelConfigs') throw new Error('storage unavailable')
+      })
+      vm.openAiBaseUrl = 'https://provider-a.example.com/v1'
+      vm.openAiApiKey = 'key-a'
+      vm.openAiModelId = 'model-a'
+
+      await vm.handleSave('openai')
+
+      expect(notification.error).toHaveBeenCalledWith({ message: 'Error', description: 'Failed to save OpenAI configuration' })
+      // The model is not added without its endpoint binding.
+      expect(vm.modelOptions.some((m: any) => m.name === 'model-a')).toBe(false)
+      expect(notification.success).not.toHaveBeenCalled()
+    })
+
+    it('validates the endpoint in the form rather than one already bound to the model', async () => {
+      const vm = await mountWithStorage()
+      ;(getAllExtensionState as ReturnType<typeof vi.fn>).mockResolvedValue({
+        apiConfiguration: { openAiModelConfigs: { 'model-a': { baseUrl: 'https://old.example.com/v1', apiKey: 'old-key' } } }
+      })
+      vm.openAiBaseUrl = 'https://new.example.com/v1'
+      vm.openAiApiKey = 'new-key'
+      vm.openAiModelId = 'model-a'
+
+      await vm.handleCheck('openai')
+
+      expect(mockWindowApi.validateApiKey).toHaveBeenCalledWith(
+        expect.objectContaining({ openAiBaseUrl: 'https://new.example.com/v1', openAiApiKey: 'new-key', openAiModelConfigs: {} })
+      )
+    })
+
+    it('adds the same model ID once per endpoint under different display names', async () => {
+      const vm = await mountWithStorage()
+      vm.openAiBaseUrl = 'https://provider-a.example.com/v1'
+      vm.openAiApiKey = 'key-a'
+      vm.openAiModelId = 'shared-model'
+      await vm.handleSave('openai')
+
+      vm.openAiBaseUrl = 'https://provider-b.example.com/v1'
+      vm.openAiApiKey = 'key-b'
+      vm.openAiModelId = 'shared-model'
+      vm.openAiDisplayName = '  shared-model-b  '
+      await vm.handleSave('openai')
+
+      expect(storedConfigs()).toEqual({
+        'shared-model': { baseUrl: 'https://provider-a.example.com/v1', apiKey: 'key-a', apiFormat: 'chat-completions' },
+        'shared-model-b': { baseUrl: 'https://provider-b.example.com/v1', apiKey: 'key-b', apiFormat: 'chat-completions', modelId: 'shared-model' }
+      })
+      expect(vm.modelOptions.filter((m: any) => m.apiProvider === 'openai').map((m: any) => ({ id: m.id, name: m.name }))).toEqual([
+        { id: 'shared-model', name: 'shared-model' },
+        { id: 'shared-model-b', name: 'shared-model-b' }
+      ])
+      // The display name is cleared so the next model is not added under it by accident.
+      expect(vm.openAiDisplayName).toBe('')
+    })
+
+    it('binds LiteLLM models to their own endpoint and display name', async () => {
+      const vm = await mountWithStorage()
+      vm.liteLlmBaseUrl = 'http://127.0.0.1:8091/v1'
+      vm.liteLlmApiKey = 'key-a'
+      vm.liteLlmModelId = 'claude-opus-5-5'
+      await vm.handleSave('litellm')
+
+      vm.liteLlmBaseUrl = 'http://127.0.0.1:8092/v1'
+      vm.liteLlmApiKey = 'key-b'
+      vm.liteLlmModelId = 'claude-opus-5-5'
+      vm.liteLlmDisplayName = 'opus-b'
+      await vm.handleSave('litellm')
+
+      expect(JSON.parse(secrets.get('liteLlmModelConfigs') || '{}')).toEqual({
+        'claude-opus-5-5': { baseUrl: 'http://127.0.0.1:8091/v1', apiKey: 'key-a' },
+        'opus-b': { baseUrl: 'http://127.0.0.1:8092/v1', apiKey: 'key-b', modelId: 'claude-opus-5-5' }
+      })
+      expect(vm.modelOptions.some((m: any) => m.name === 'opus-b' && m.apiProvider === 'litellm')).toBe(true)
+      expect(vm.liteLlmDisplayName).toBe('')
+    })
+
+    it('binds Anthropic models to their own endpoint and display name', async () => {
+      const vm = await mountWithStorage()
+      vm.anthropicApiKey = 'key-a'
+      vm.anthropicModelId = 'claude-opus-5-5'
+      await vm.handleSave('anthropic')
+
+      vm.anthropicBaseUrl = 'https://gateway.example.com'
+      vm.anthropicApiKey = 'key-b'
+      vm.anthropicModelId = 'claude-opus-5-5'
+      vm.anthropicDisplayName = 'opus-gateway'
+      await vm.handleSave('anthropic')
+
+      expect(JSON.parse(secrets.get('anthropicModelConfigs') || '{}')).toEqual({
+        'claude-opus-5-5': { baseUrl: '', apiKey: 'key-a' },
+        'opus-gateway': { baseUrl: 'https://gateway.example.com', apiKey: 'key-b', modelId: 'claude-opus-5-5' }
+      })
+      expect(vm.anthropicDisplayName).toBe('')
+    })
+
+    it('pins the shared LiteLLM and Anthropic endpoints to models added before per-model endpoints existed', async () => {
+      globals = {
+        modelOptions: [
+          { id: 'lite-legacy', name: 'lite-legacy', checked: true, type: 'custom', apiProvider: 'litellm' },
+          { id: 'claude-legacy', name: 'claude-legacy', checked: true, type: 'custom', apiProvider: 'anthropic' }
+        ],
+        liteLlmBaseUrl: 'http://127.0.0.1:4000'
+      }
+      secrets.set('liteLlmApiKey', 'lite-key')
+      secrets.set('anthropicApiKey', 'claude-key')
+
+      await mountWithStorage()
+
+      expect(JSON.parse(secrets.get('liteLlmModelConfigs') || '{}')).toEqual({
+        'lite-legacy': { baseUrl: 'http://127.0.0.1:4000', apiKey: 'lite-key' }
+      })
+      // An empty Anthropic base URL means the official endpoint.
+      expect(JSON.parse(secrets.get('anthropicModelConfigs') || '{}')).toEqual({
+        'claude-legacy': { baseUrl: '', apiKey: 'claude-key' }
+      })
+    })
+
+    it('does not pin legacy models to an incomplete shared endpoint', async () => {
+      globals = {
+        modelOptions: [
+          { id: 'lite-legacy', name: 'lite-legacy', checked: true, type: 'custom', apiProvider: 'litellm' },
+          { id: 'claude-legacy', name: 'claude-legacy', checked: true, type: 'custom', apiProvider: 'anthropic' }
+        ],
+        anthropicBaseUrl: 'https://gateway.example.com'
+      }
+      secrets.set('liteLlmApiKey', 'lite-key')
+
+      await mountWithStorage()
+
+      expect(storeSecret).not.toHaveBeenCalledWith('liteLlmModelConfigs', expect.anything())
+      expect(storeSecret).not.toHaveBeenCalledWith('anthropicModelConfigs', expect.anything())
+    })
+
+    it('shows the bound model ID when the selected model is a display name', async () => {
+      globals = {
+        modelOptions: [],
+        openAiModelId: 'gpt-b',
+        liteLlmModelId: 'opus-b',
+        anthropicModelId: 'claude-plain'
+      }
+      secrets.set('openAiModelConfigs', JSON.stringify({ 'gpt-b': { baseUrl: 'https://b.example.com/v1', apiKey: 'k', modelId: 'gpt-real' } }))
+      secrets.set(
+        'liteLlmModelConfigs',
+        JSON.stringify({ 'opus-b': { baseUrl: 'http://127.0.0.1:8092/v1', apiKey: 'k', modelId: 'claude-opus-5-5' } })
+      )
+
+      const vm = await mountWithStorage()
+
+      expect(vm.openAiModelId).toBe('gpt-real')
+      expect(vm.liteLlmModelId).toBe('claude-opus-5-5')
+      expect(vm.anthropicModelId).toBe('claude-plain')
+    })
+
+    it('drops the bound LiteLLM endpoint when the model is removed', async () => {
+      globals = { modelOptions: [{ id: 'opus-b', name: 'opus-b', checked: true, type: 'custom', apiProvider: 'litellm' }] }
+      secrets.set(
+        'liteLlmModelConfigs',
+        JSON.stringify({ 'opus-b': { baseUrl: 'http://127.0.0.1:8092/v1', apiKey: 'k', modelId: 'claude-opus-5-5' } })
+      )
+      const vm = await mountWithStorage()
+
+      vm.removeModel(vm.modelOptions.find((m: any) => m.name === 'opus-b'))
+      await flushPromises()
+
+      expect(secrets.has('liteLlmModelConfigs')).toBe(false)
+    })
+
+    it('does not touch endpoint bindings when removing a model from another provider', async () => {
+      globals = { modelOptions: [{ id: 'deepseek-chat', name: 'deepseek-chat', checked: true, type: 'custom', apiProvider: 'deepseek' }] }
+      const vm = await mountWithStorage()
+      vi.mocked(getSecret).mockClear()
+
+      vm.removeModel(vm.modelOptions.find((m: any) => m.name === 'deepseek-chat'))
+      await flushPromises()
+
+      expect(vm.modelOptions.some((m: any) => m.name === 'deepseek-chat')).toBe(false)
+      expect(getSecret).not.toHaveBeenCalled()
+    })
+
+    it.each([
+      ['litellm', 'liteLlmBaseUrl', 'Failed to save LiteLLM configuration'],
+      ['anthropic', 'anthropicBaseUrl', 'user.saveAnthropicConfigFailed']
+    ])('does not add a %s model when its shared endpoint cannot be saved', async (provider, baseUrlKey, description) => {
+      const vm = await mountWithStorage()
+      ;(updateGlobalState as ReturnType<typeof vi.fn>).mockImplementation(async (key: string) => {
+        if (key === baseUrlKey) throw new Error('storage unavailable')
+      })
+      vi.mocked(notification.error).mockClear()
+      if (provider === 'litellm') {
+        vm.liteLlmBaseUrl = 'http://127.0.0.1:8091/v1'
+        vm.liteLlmApiKey = 'key-a'
+        vm.liteLlmModelId = 'model-a'
+      } else {
+        vm.anthropicApiKey = 'key-a'
+        vm.anthropicModelId = 'model-a'
+      }
+
+      await vm.handleSave(provider)
+
+      expect(notification.error).toHaveBeenCalledWith({ message: 'Error', description })
+      expect(vm.modelOptions.some((m: any) => m.name === 'model-a')).toBe(false)
+      expect(notification.success).not.toHaveBeenCalled()
+    })
+
+    it.each([
+      ['litellm', 'liteLlmModelConfigs'],
+      ['anthropic', 'anthropicModelConfigs']
+    ])('validates the %s endpoint in the form rather than one already bound to the model', async (provider, configsKey) => {
+      const vm = await mountWithStorage()
+      ;(getAllExtensionState as ReturnType<typeof vi.fn>).mockResolvedValue({
+        apiConfiguration: { [configsKey]: { 'model-a': { baseUrl: 'https://old.example.com', apiKey: 'old-key' } } }
+      })
+      vm.liteLlmBaseUrl = 'https://new.example.com'
+      vm.liteLlmApiKey = 'new-key'
+      vm.liteLlmModelId = 'model-a'
+      vm.anthropicApiKey = 'new-key'
+      vm.anthropicModelId = 'model-a'
+
+      await vm.handleCheck(provider)
+
+      expect(mockWindowApi.validateApiKey).toHaveBeenCalledWith(expect.objectContaining({ apiProvider: provider, [configsKey]: {} }))
+    })
+
+    it('updates the display name from each provider form', async () => {
+      const vm = await mountWithStorage()
+      vm.addModelSwitch = true
+      await nextTick()
+      const inputs = wrapper
+        .findAllComponents('.a-input')
+        .filter((input) => (input as VueWrapper<any>).props().placeholder === 'user.modelDisplayNamePh')
+      expect(inputs).toHaveLength(3)
+
+      await inputs[0].find('input').setValue('lite-name')
+      await inputs[1].find('input').setValue('openai-name')
+      await inputs[2].find('input').setValue('anthropic-name')
+
+      expect(vm.liteLlmDisplayName).toBe('lite-name')
+      expect(vm.openAiDisplayName).toBe('openai-name')
+      expect(vm.anthropicDisplayName).toBe('anthropic-name')
     })
   })
 })

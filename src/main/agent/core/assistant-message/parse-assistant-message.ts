@@ -5,6 +5,8 @@
 // Licensed under the Apache License, Version 2.0
 
 import { AssistantMessageContent, TextContent, ToolUse, ToolParamName, toolParamNames, toolUseNames, ToolUseName } from '.' // Assuming types are defined in index.ts or a similar file
+import { convertDsmlToolCalls, decodeDsmlParam } from './dsml-output-parser'
+import { decodeNativeParam } from '../../shared/native-tools'
 
 const DSML_PREFIX = '(?:[｜|‖]\\s*)+DSML\\s*(?:[｜|‖]\\s*)+'
 const DSML_MARKUP_TAG = new RegExp(`<\\s*/?\\s*${DSML_PREFIX}\\s*(?:calls|tool_calls|function_calls|invoke|parameter)\\b[^<>]*>?`, 'gi')
@@ -12,6 +14,10 @@ const DSML_MARKUP_TAG = new RegExp(`<\\s*/?\\s*${DSML_PREFIX}\\s*(?:calls|tool_c
 // XML-looking closer, e.g. "</parameter>\n</invoke>".
 const BARE_DSML_CLOSE_TAG = /<\s*\/\s*(?:invoke|parameter)\s*>/gi
 const MARKDOWN_CODE_SEGMENT = /(```[\s\S]*?```|`[^`\n]*`)/g
+// MiniMax and GLM models can return their reasoning inline as a leading
+// <think> block instead of a separate reasoning field. An unclosed block means
+// the stream is still (or was cut) inside the reasoning.
+const LEADING_THINK_BLOCK = /^\s*<(think|thinking)>[\s\S]*?(?:<\/\1>|$)/
 
 // `toolUseNames` is initialized by the barrel module after this file loads, so
 // these patterns are built lazily instead of at module scope.
@@ -284,10 +290,16 @@ export function parseAssistantMessageV1(assistantMessage: string): AssistantMess
  * @returns An array of `AssistantMessageContent` objects, which can be `TextContent` or `ToolUse`.
  *          Blocks that were not fully closed by the end of the input string will have their `partial` flag set to `true`.
  */
-export function parseAssistantMessageV2(assistantMessage: string): AssistantMessageContent[] {
+export function parseAssistantMessageV2(assistantMessage: string, options: { nativeToolCall?: boolean } = {}): AssistantMessageContent[] {
   // GLM models wrap tool calls with <tool_call>/<tool_call>, strip them so
   // the standard XML parser can find the actual tool tags directly.
   assistantMessage = assistantMessage.replace(/<\/?tool_call>/g, '')
+
+  // Normalize standard DeepSeek DSML tool-call blocks with the text-mode port
+  // of the official state machine before the generic XML parser runs.
+  const dsmlConversion = convertDsmlToolCalls(assistantMessage, toolUseNames, toolParamNames)
+  assistantMessage = dsmlConversion.text
+  const dsmlBridge = dsmlConversion.converted
 
   // DeepSeek-compatible endpoints can leak DSML tool calls into the text stream.
   // Recognize them here so they use the same registry, approval and dispatch path
@@ -355,8 +367,18 @@ export function parseAssistantMessageV2(assistantMessage: string): AssistantMess
     toolParamOpenTags.set(`<${name}>`, name)
   }
 
+  // Tool tags mentioned while the model is thinking are not tool calls, so the
+  // reasoning block is kept as plain text without being scanned for tags.
+  const thinkBlockEnd = assistantMessage.match(LEADING_THINK_BLOCK)?.[0].length ?? 0
+
   const len = assistantMessage.length
   for (let i = 0; i < len; i++) {
+    if (i === 0 && thinkBlockEnd > 0) {
+      currentTextContentStart = 0
+      currentTextContent = { type: 'text', content: '', partial: true }
+      i = thinkBlockEnd - 1
+      continue
+    }
     const currentCharIndex = i
     const dsmlTag = dsmlTags.get(i)
     // Some responses omit the closing quote in name="limit> / name="offset>.
@@ -595,6 +617,30 @@ export function parseAssistantMessageV2(assistantMessage: string): AssistantMess
     }
   }
 
+  if (dsmlBridge) {
+    for (const block of contentBlocks) {
+      if (block.type !== 'tool_use') continue
+      for (const key of Object.keys(block.params) as ToolParamName[]) {
+        const value = block.params[key]
+        if (value !== undefined) block.params[key] = decodeDsmlParam(value, dsmlConversion.paramPrefix).trim()
+      }
+    }
+  }
+
+  // Native tool calls are bridged into XML with base64 parameter values so
+  // commands and file contents survive transport unchanged. The caller passes
+  // the bridge provenance out of band, so message text is never inspected for
+  // a marker and ordinary XML values are left untouched.
+  if (options.nativeToolCall) {
+    for (const block of contentBlocks) {
+      if (block.type !== 'tool_use') continue
+      for (const key of Object.keys(block.params) as ToolParamName[]) {
+        const value = block.params[key]
+        if (value !== undefined) block.params[key] = decodeNativeParam(value)
+      }
+    }
+  }
+
   return contentBlocks
 }
 
@@ -603,10 +649,16 @@ export function parseAssistantMessageV2(assistantMessage: string): AssistantMess
  * removing recognized Chaterm/DSML protocol markup. Ordinary angle-bracket
  * text (comparisons, HTML examples) stays substantive. A turn that only
  * contains markup residue (for example `</execute_command>` or a stream cut in
- * the middle of a tool tag) must not be treated as a final answer.
+ * the middle of a tool tag) must not be treated as a final answer. Neither
+ * must a turn that only contains a leading reasoning block.
  */
 export function hasUsableTextContent(content: string): boolean {
-  const stripped = content.replace(toolMarkupTag(), '').replace(DSML_MARKUP_TAG, '').replace(BARE_DSML_CLOSE_TAG, '').trim()
+  const stripped = content
+    .replace(LEADING_THINK_BLOCK, '')
+    .replace(toolMarkupTag(), '')
+    .replace(DSML_MARKUP_TAG, '')
+    .replace(BARE_DSML_CLOSE_TAG, '')
+    .trim()
   if (stripped.length === 0) return false
 
   const truncated = stripped.match(/^<\/?([a-z_]+)$/i)

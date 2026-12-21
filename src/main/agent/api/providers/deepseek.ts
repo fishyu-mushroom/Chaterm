@@ -11,7 +11,16 @@ import { ApiHandler } from '../'
 import { ApiHandlerOptions, DeepSeekModelId, ModelInfo, deepSeekModels } from '@shared/api'
 import { calculateApiCostOpenAI } from '../../utils/cost'
 import { convertToOpenAiMessages } from '../transform/openai-format'
-import { ApiStream } from '../transform/stream'
+import { ApiStream, yieldFinishReason } from '../transform/stream'
+import {
+  NATIVE_TOOL_INSTRUCTION,
+  accumulateNativeToolCalls,
+  buildNativeToolXml,
+  buildNativeTools,
+  type NativeToolCall
+} from '../transform/native-tools'
+
+export { buildNativeToolXml, buildNativeTools }
 import { checkProxyConnectivity, getSharedDispatcher, shouldUseProxy } from './proxy/index'
 const logger = createLogger('agent')
 
@@ -114,8 +123,21 @@ export class DeepSeekHandler implements ApiHandler {
 
   async *createMessage(systemPrompt: string, messages: Anthropic.Messages.MessageParam[]): ApiStream {
     const model = this.getModel()
+    const nativeTools = this.options.useNativeTools === true
+    const tools = nativeTools ? buildNativeTools(this.options.workspace ?? 'server') : undefined
+    if (nativeTools) {
+      logger.info('DeepSeek native tool calling enabled', {
+        event: 'deepseek.native_tools.enabled',
+        workspace: this.options.workspace ?? 'server',
+        toolCount: tools?.length ?? 0
+      })
+    }
+    const effectiveSystemPrompt = nativeTools ? `${systemPrompt}\n\n${NATIVE_TOOL_INSTRUCTION}` : systemPrompt
 
-    const openAiMessages: OpenAI.Chat.ChatCompletionMessageParam[] = [{ role: 'system', content: systemPrompt }, ...convertToOpenAiMessages(messages)]
+    const openAiMessages: OpenAI.Chat.ChatCompletionMessageParam[] = [
+      { role: 'system', content: effectiveSystemPrompt },
+      ...convertToOpenAiMessages(messages)
+    ]
 
     const stream = await this.client.chat.completions.create({
       model: model.id,
@@ -127,12 +149,22 @@ export class DeepSeekHandler implements ApiHandler {
       stream: true,
       stream_options: { include_usage: true },
       // Ignored in thinking mode, keeps non-thinking mode deterministic
-      temperature: 0
+      temperature: 0,
+      // Thinking mode rejects tool_choice "required", so the native path
+      // disables thinking and forces exactly one function call per turn. This
+      // prevents the model from falling back to its XML/DSML habit and ending
+      // the task with a text-only turn.
+      ...(nativeTools && tools ? { tools, tool_choice: 'required' as const, thinking: { type: 'disabled' as const } } : {})
     })
+
+    const pendingToolCalls = new Map<number, NativeToolCall>()
 
     for await (const chunk of stream) {
       const delta = chunk.choices[0]?.delta
-      if (delta?.content) {
+      // In native mode only structured tool calls reach the agent. Suppress
+      // free-form content so a model that still writes XML/DSML cannot leak it
+      // into the parser or be mistaken for a final answer.
+      if (delta?.content && !nativeTools) {
         yield {
           type: 'text',
           text: delta.content
@@ -146,8 +178,32 @@ export class DeepSeekHandler implements ApiHandler {
         }
       }
 
+      if (nativeTools && delta?.tool_calls) {
+        accumulateNativeToolCalls(pendingToolCalls, delta.tool_calls)
+      }
+
+      yield* yieldFinishReason(chunk.choices[0]?.finish_reason)
+
       if (chunk.usage) {
         yield* this.yieldUsage(model.info, chunk.usage)
+      }
+    }
+
+    if (nativeTools && pendingToolCalls.size > 0) {
+      const calls = [...pendingToolCalls.values()]
+      if (calls.length > 1) {
+        logger.warn('DeepSeek returned multiple native tool calls; using the first', {
+          event: 'deepseek.native_tools.multiple_calls',
+          count: calls.length
+        })
+      }
+      const toolXml = buildNativeToolXml(calls[0])
+      if (toolXml) {
+        yield {
+          type: 'text',
+          text: toolXml,
+          nativeToolCall: true
+        }
       }
     }
   }

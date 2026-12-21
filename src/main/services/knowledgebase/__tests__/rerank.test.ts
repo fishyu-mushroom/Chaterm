@@ -237,6 +237,61 @@ describe('createKbRerankRuntime', () => {
     expect(runtime.reranker?.type).toBe('dedicated')
   })
 
+  it('uses the endpoint bound to an OpenAI Compatible rerank model', () => {
+    const openAiRerankModel = { id: 'openai-reranker', name: 'openai-reranker', checked: true, type: 'rerank', apiProvider: 'openai' }
+    const selection = { version: 2 as const, model: { provider: 'openai' as const, modelId: 'openai-reranker', modelType: 'rerank' } }
+
+    // Without a shared OpenAI endpoint the dedicated reranker can only come from the bound one.
+    expect(createKbRerankRuntime(selection, { apiProvider: 'openai' }, [openAiRerankModel]).reranker).toBeUndefined()
+    const runtime = createKbRerankRuntime(
+      selection,
+      {
+        apiProvider: 'openai',
+        openAiModelConfigs: { 'openai-reranker': { baseUrl: 'http://127.0.0.1:8000/v1', apiKey: 'rerank-secret' } }
+      },
+      [openAiRerankModel]
+    )
+    expect(runtime.reranker?.type).toBe('dedicated')
+  })
+
+  it.each([
+    ['openai', { openAiModelConfigs: { 'rerank-b': { baseUrl: 'http://127.0.0.1:8001/v1', apiKey: 'key-b', modelId: 'bge-reranker' } } }],
+    ['litellm', { liteLlmModelConfigs: { 'rerank-b': { baseUrl: 'http://127.0.0.1:8001/v1', apiKey: 'key-b', modelId: 'bge-reranker' } } }],
+    ['anthropic', { anthropicModelConfigs: { 'rerank-b': { baseUrl: 'http://127.0.0.1:8001/v1', apiKey: 'key-b', modelId: 'bge-reranker' } } }]
+  ] as const)('sends the bound %s model ID for a rerank model added under a display name', (provider, bindings) => {
+    const model = { id: 'rerank-b', name: 'rerank-b', checked: true, type: 'rerank', apiProvider: provider }
+    const runtime = createKbRerankRuntime(
+      { version: 2, model: { provider, modelId: 'rerank-b', modelType: 'rerank' } },
+      { apiProvider: provider, ...bindings },
+      [model]
+    )
+
+    expect(runtime.reranker).toBeInstanceOf(DedicatedApiReranker)
+    expect((runtime.reranker as unknown as { config: Record<string, unknown> }).config).toMatchObject({
+      baseUrl: 'http://127.0.0.1:8001/v1',
+      apiKey: 'key-b',
+      modelId: 'bge-reranker'
+    })
+  })
+
+  it.each([
+    ['litellm', { liteLlmBaseUrl: 'http://127.0.0.1:4000', liteLlmApiKey: 'shared-key', liteLlmModelId: 'chat-model' }],
+    ['anthropic', { anthropicBaseUrl: 'http://127.0.0.1:4000', anthropicApiKey: 'shared-key', anthropicModelId: 'chat-model' }]
+  ] as const)('uses the shared %s endpoint and the selected name for unbound rerank models', (provider, sharedEndpoint) => {
+    const model = { id: 'shared-reranker', name: 'shared-reranker', checked: true, type: 'rerank', apiProvider: provider }
+    const runtime = createKbRerankRuntime(
+      { version: 2, model: { provider, modelId: 'shared-reranker', modelType: 'rerank' } },
+      { apiProvider: provider, ...sharedEndpoint },
+      [model]
+    )
+
+    expect((runtime.reranker as unknown as { config: Record<string, unknown> }).config).toMatchObject({
+      baseUrl: 'http://127.0.0.1:4000',
+      apiKey: 'shared-key',
+      modelId: 'shared-reranker'
+    })
+  })
+
   it('migrates legacy LLM and auto configs to a single LLM reranker', () => {
     const runtime = createKbRerankRuntime(
       {

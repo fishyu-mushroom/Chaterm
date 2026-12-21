@@ -103,6 +103,7 @@ function buildQizhiGroupedChildren(orgUuid: string, orgAssetType: string, nodes:
       ip: node.asset_ip,
       uuid: node.uuid,
       comment: node.comment,
+      bastionComment: node.bastion_comment,
       asset_type: orgAssetType,
       organizationId: orgUuid
     }))
@@ -126,6 +127,7 @@ function buildQizhiGroupedChildren(orgUuid: string, orgAssetType: string, nodes:
       ip: node.asset_ip,
       uuid: node.uuid,
       comment: node.comment,
+      bastionComment: node.bastion_comment,
       asset_type: orgAssetType,
       organizationId: orgUuid
     })
@@ -293,9 +295,28 @@ export async function getLocalAssetRouteLogic(db: Database, searchType: string, 
       `)
       const groups = groupsStmt.all() || []
 
+      // Latest connection time per host. A bastion's history rows carry its uuid as organization_id.
+      const historyRows = db
+        .prepare(
+          `
+        SELECT asset_uuid, organization_id, MAX(connected_at) AS last_connected
+        FROM t_connection_history
+        GROUP BY asset_uuid, organization_id
+      `
+        )
+        .all() as Array<{ asset_uuid: string; organization_id: string | null; last_connected: string | null }>
+      const lastConnectedByUuid = new Map<string, string>()
+      for (const row of historyRows) {
+        for (const uuid of [row.asset_uuid, row.organization_id]) {
+          if (uuid && row.last_connected && row.last_connected > (lastConnectedByUuid.get(uuid) || '')) {
+            lastConnectedByUuid.set(uuid, row.last_connected)
+          }
+        }
+      }
+
       for (const group of groups) {
         const assetsStmt = db.prepare(`
-          SELECT label, asset_ip, uuid, group_name, auth_type, port, username, password, key_chain_id, asset_type, favorite, need_proxy, proxy_name, jump_host_uuid
+          SELECT label, asset_ip, uuid, group_name, auth_type, port, username, password, key_chain_id, asset_type, favorite, need_proxy, proxy_name, jump_host_uuid, color_tag
           FROM t_assets
           WHERE group_name = ?
           ORDER BY created_at
@@ -323,7 +344,9 @@ export async function getLocalAssetRouteLogic(db: Database, searchType: string, 
               organizationId: isOrganizationType(item.asset_type) ? item.uuid : 'personal',
               needProxy: item.need_proxy === 1,
               proxyName: item.proxy_name,
-              jumpHostUuid: item.jump_host_uuid || ''
+              jumpHostUuid: item.jump_host_uuid || '',
+              colorTag: item.color_tag || '',
+              lastConnected: lastConnectedByUuid.get(item.uuid) || ''
             }))
           })
         }
@@ -347,6 +370,7 @@ export async function getLocalAssetRouteLogic(db: Database, searchType: string, 
                    COALESCE(a.username, h.asset_username) as asset_username,
                    COALESCE(a.asset_type, h.asset_type) as asset_type,
                    h.organization_id,
+                   a.color_tag as color_tag,
                    MAX(h.connected_at) as last_connected
             FROM t_connection_history h
             LEFT JOIN t_assets a ON a.uuid = h.asset_uuid
@@ -374,6 +398,7 @@ export async function getLocalAssetRouteLogic(db: Database, searchType: string, 
                 username: item.asset_username || '',
                 asset_type: item.asset_type || 'person',
                 organizationId: item.organization_id || 'personal',
+                colorTag: item.color_tag || '',
                 lastConnected: item.last_connected || ''
               }))
             })
@@ -383,7 +408,7 @@ export async function getLocalAssetRouteLogic(db: Database, searchType: string, 
         }
 
         const favoritesStmt = db.prepare(`
-          SELECT label, asset_ip, uuid, group_name,label,auth_type,port,username,password,key_chain_id,asset_type
+          SELECT label, asset_ip, uuid, group_name,label,auth_type,port,username,password,key_chain_id,asset_type,color_tag
           FROM t_assets
           WHERE favorite = 1 AND asset_type IN ('person', 'person-switch-cisco', 'person-switch-huawei')
           ORDER BY created_at
@@ -410,7 +435,8 @@ export async function getLocalAssetRouteLogic(db: Database, searchType: string, 
               asset_type: item.asset_type || 'person',
               organizationId: 'personal',
               needProxy: item.need_proxy === 1,
-              proxyName: item.proxy_name
+              proxyName: item.proxy_name,
+              colorTag: item.color_tag || ''
             }))
           })
         }
@@ -426,7 +452,7 @@ export async function getLocalAssetRouteLogic(db: Database, searchType: string, 
 
       for (const group of groups) {
         const assetsStmt = db.prepare(`
-          SELECT label, asset_ip, uuid, group_name,label,auth_type,port,username,password,key_chain_id,asset_type,favorite
+          SELECT label, asset_ip, uuid, group_name,label,auth_type,port,username,password,key_chain_id,asset_type,favorite,color_tag
           FROM t_assets
           WHERE group_name = ? AND asset_type IN ('person', 'person-switch-cisco', 'person-switch-huawei')
           ORDER BY created_at
@@ -453,7 +479,8 @@ export async function getLocalAssetRouteLogic(db: Database, searchType: string, 
               asset_type: item.asset_type || 'person',
               organizationId: 'personal',
               needProxy: item.need_proxy === 1,
-              proxyName: item.proxy_name
+              proxyName: item.proxy_name,
+              colorTag: item.color_tag || ''
             }))
           })
         }
@@ -472,6 +499,7 @@ export async function getLocalAssetRouteLogic(db: Database, searchType: string, 
                    oa.host as asset_ip,
                    oa.hostname as asset_label,
                    oa.comment,
+                   oa.bastion_comment,
                    h.asset_port,
                    h.asset_username,
                    a.asset_type,
@@ -482,7 +510,7 @@ export async function getLocalAssetRouteLogic(db: Database, searchType: string, 
             JOIN t_assets a ON a.uuid = oa.organization_uuid
             WHERE h.organization_id != 'personal'
               AND a.asset_type IN (${orgTypePlaceholders})
-            GROUP BY h.asset_uuid, oa.host, oa.hostname, oa.comment, h.asset_port, h.asset_username, a.asset_type, oa.organization_uuid
+            GROUP BY h.asset_uuid, oa.host, oa.hostname, oa.comment, oa.bastion_comment, h.asset_port, h.asset_username, a.asset_type, oa.organization_uuid
             ORDER BY last_connected DESC
             LIMIT 10
           `)
@@ -500,6 +528,7 @@ export async function getLocalAssetRouteLogic(db: Database, searchType: string, 
                 ip: item.asset_ip || '',
                 uuid: item.asset_uuid || '',
                 comment: item.comment,
+                bastionComment: item.bastion_comment,
                 port: item.asset_port || 22,
                 username: item.asset_username || '',
                 asset_type: item.asset_type || 'organization',
@@ -542,7 +571,7 @@ export async function getLocalAssetRouteLogic(db: Database, searchType: string, 
 
         // Favorite organization sub-assets (based on available types)
         const favoriteSubAssetsStmt = db.prepare(`
-          SELECT oa.hostname as asset_name, oa.host as asset_ip, oa.organization_uuid, oa.uuid, oa.favorite, oa.comment,
+          SELECT oa.hostname as asset_name, oa.host as asset_ip, oa.organization_uuid, oa.uuid, oa.favorite, oa.comment, oa.bastion_comment,
                  a.label as org_label, a.asset_ip as org_ip, a.asset_type
           FROM t_organization_assets oa
           JOIN t_assets a ON oa.organization_uuid = a.uuid
@@ -559,6 +588,7 @@ export async function getLocalAssetRouteLogic(db: Database, searchType: string, 
             ip: subAsset.asset_ip,
             uuid: subAsset.uuid,
             comment: subAsset.comment,
+            bastionComment: subAsset.bastion_comment,
             asset_type: subAsset.asset_type || 'organization',
             organizationId: subAsset.organization_uuid
           })
@@ -590,6 +620,7 @@ export async function getLocalAssetRouteLogic(db: Database, searchType: string, 
               oa.hostname,
               oa.favorite,
               oa.comment,
+              oa.bastion_comment,
               oa.uuid as asset_uuid,
               a.label as org_label,
               a.asset_type as org_asset_type
@@ -608,6 +639,7 @@ export async function getLocalAssetRouteLogic(db: Database, searchType: string, 
             ip: asset.asset_host,
             uuid: asset.asset_uuid,
             comment: asset.comment,
+            bastionComment: asset.bastion_comment,
             asset_type: asset.org_asset_type || 'organization',
             organizationId: asset.organization_uuid,
             folderUuid: folder.uuid
@@ -680,6 +712,7 @@ export async function getLocalAssetRouteLogic(db: Database, searchType: string, 
               ip: node.asset_ip,
               uuid: node.uuid,
               comment: node.comment,
+              bastionComment: node.bastion_comment,
               asset_type: assetType,
               organizationId: orgAsset.uuid
             }))

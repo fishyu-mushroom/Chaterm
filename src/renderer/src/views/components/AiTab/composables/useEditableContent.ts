@@ -2,16 +2,15 @@ import { ref, nextTick, type Ref } from 'vue'
 import type { ContentPart, ContextDocRef, ContextPastChatRef, ImageContentPart, ContextCommandRef, ContextSkillRef } from '@shared/WebviewMessage'
 import type { ChatOption, DocOption } from '../types'
 import { getChipLabel } from '../utils'
-import FileTextOutlinedSvg from '@ant-design/icons-svg/es/asn/FileTextOutlined'
-import MessageOutlinedSvg from '@ant-design/icons-svg/es/asn/MessageOutlined'
-import skillsIconSrc from '@/assets/icons/skills.svg'
+import { CHAT_ICON_PATHS, type ChatIconName } from '../chatIcons'
+import { useInputHistory } from './useInputHistory'
 
 // ============================================================================
 // Types
 // ============================================================================
 
-type IconNode = { tag: string; attrs?: Record<string, string>; children?: IconNode[] }
-type IconDefinitionLike = { icon: IconNode | ((primaryColor: string, secondaryColor: string) => IconNode) }
+const SVG_NS = 'http://www.w3.org/2000/svg'
+const CHIP_ICONS: Record<'doc' | 'chat' | 'skill', ChatIconName> = { doc: 'file', chat: 'message', skill: 'skill' }
 
 const CONTEXT_DRAG_HTML_ATTR = 'data-chaterm-context'
 
@@ -111,6 +110,7 @@ export function useEditableContent(options: UseEditableContentOptions) {
   const isEditableEmpty = ref(true)
   const savedSelection = ref<Range | null>(null)
   const isSyncingFromEditable = ref(false)
+  const { navigateInputHistory } = useInputHistory(chatInputParts)
 
   /**
    * Get the character immediately before the caret.
@@ -220,29 +220,29 @@ export function useEditableContent(options: UseEditableContentOptions) {
   // SVG Icon Creation (for chip icons)
   // ============================================================================
 
-  const createSvgElement = (node: IconNode): SVGElement => {
-    const el = document.createElementNS('http://www.w3.org/2000/svg', node.tag)
-    if (node.attrs) {
-      for (const [key, value] of Object.entries(node.attrs)) {
-        el.setAttribute(key, value)
-      }
+  // Draws the same outline icon as ChatIcon.vue; chips are built as plain DOM inside the contenteditable.
+  const createIconSvg = (name: ChatIconName): SVGElement => {
+    const svg = document.createElementNS(SVG_NS, 'svg')
+    const attrs = {
+      viewBox: '0 0 24 24',
+      width: '12',
+      height: '12',
+      fill: 'none',
+      stroke: 'currentColor',
+      'stroke-width': '1.7',
+      'stroke-linecap': 'round',
+      'stroke-linejoin': 'round',
+      'aria-hidden': 'true',
+      focusable: 'false'
     }
-    if (node.children) {
-      for (const child of node.children) {
-        el.appendChild(createSvgElement(child))
-      }
+    for (const [key, value] of Object.entries(attrs)) {
+      svg.setAttribute(key, value)
     }
-    return el
-  }
-
-  const createIconSvg = (iconDef: IconDefinitionLike): SVGElement => {
-    const iconNode = typeof iconDef.icon === 'function' ? iconDef.icon('currentColor', 'currentColor') : iconDef.icon
-    const svg = createSvgElement(iconNode)
-    svg.setAttribute('width', '12')
-    svg.setAttribute('height', '12')
-    svg.setAttribute('fill', 'currentColor')
-    svg.setAttribute('aria-hidden', 'true')
-    svg.setAttribute('focusable', 'false')
+    for (const d of CHAT_ICON_PATHS[name]) {
+      const path = document.createElementNS(SVG_NS, 'path')
+      path.setAttribute('d', d)
+      svg.appendChild(path)
+    }
     return svg
   }
 
@@ -311,18 +311,11 @@ export function useEditableContent(options: UseEditableContentOptions) {
       const iconSpan = document.createElement('span')
       iconSpan.className = 'mention-icon'
 
+      const iconSvg = createIconSvg(CHIP_ICONS[chipType])
       if (chipType === 'skill') {
-        const img = document.createElement('img')
-        img.src = skillsIconSrc
-        img.width = 12
-        img.height = 12
-        img.className = 'mention-icon-svg'
-        img.setAttribute('aria-hidden', 'true')
-        iconSpan.appendChild(img)
-      } else {
-        const iconSvg = createIconSvg(chipType === 'doc' ? FileTextOutlinedSvg : MessageOutlinedSvg)
-        iconSpan.appendChild(iconSvg)
+        iconSvg.classList.add('mention-icon-svg')
       }
+      iconSpan.appendChild(iconSvg)
       chip.appendChild(iconSpan)
     }
 
@@ -440,6 +433,41 @@ export function useEditableContent(options: UseEditableContentOptions) {
       .filter((part): part is ContentPart & { type: 'text' } => part.type === 'text')
       .map((part) => part.text)
       .join('')
+  }
+
+  /**
+   * Whether the caret sits on the first or last line of the input, where an
+   * arrow key has no line left to move to.
+   */
+  const isCaretOnEdgeLine = (edge: 'first' | 'last'): boolean => {
+    const el = editableRef.value
+    const selection = window.getSelection()
+    if (!el || !selection || selection.rangeCount === 0 || !selection.isCollapsed) return false
+    const caret = selection.getRangeAt(0)
+    if (!el.contains(caret.startContainer)) return false
+
+    const content = document.createRange()
+    content.selectNodeContents(el)
+    const contentRect = content.getBoundingClientRect?.()
+
+    // Hard line breaks between the caret and that edge of the content
+    if (edge === 'first') {
+      content.setEnd(caret.startContainer, caret.startOffset)
+    } else {
+      content.setStart(caret.startContainer, caret.startOffset)
+    }
+    const parts: ContentPart[] = []
+    for (const child of Array.from(content.cloneContents().childNodes)) {
+      walkNode(child, parts)
+    }
+    if (extractPlainTextFromParts(parts).includes('\n')) return false
+
+    // Soft-wrapped lines exist only in layout, so compare boxes when the caret has one.
+    // It has none on an empty line or between elements.
+    const caretRect = caret.getBoundingClientRect?.()
+    if (!caretRect || !contentRect || caretRect.height === 0) return true
+    const tolerance = caretRect.height / 2
+    return edge === 'first' ? caretRect.top - contentRect.top < tolerance : contentRect.bottom - caretRect.bottom < tolerance
   }
 
   // ============================================================================
@@ -775,6 +803,18 @@ export function useEditableContent(options: UseEditableContentOptions) {
         return
       }
       handleSendClick('send')
+      return
+    }
+
+    // Recall sent inputs with the arrow keys, only where the caret cannot move any further.
+    const isPlainArrow = (e.key === 'ArrowUp' || e.key === 'ArrowDown') && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey
+    if (isPlainArrow && mode === 'create' && !e.isComposing) {
+      const older = e.key === 'ArrowUp'
+      if (isCaretOnEdgeLine(older ? 'first' : 'last') && navigateInputHistory(older ? 'older' : 'newer')) {
+        e.preventDefault()
+        // Wait for the parts watcher to render the recalled content
+        nextTick(moveCaretToEnd)
+      }
       return
     }
 

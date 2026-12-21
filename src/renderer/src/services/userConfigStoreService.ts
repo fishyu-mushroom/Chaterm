@@ -9,7 +9,9 @@ import { type ConfigSyncMeta, buildDefaultConfigSyncMeta } from './configSyncMan
 import { THEME_PRESETS } from '../../../shared/themes/presets'
 import { resolveThemePreset } from '../../../shared/themes/resolve'
 import type { ThemeId } from '../../../shared/themes/types'
+import type { CustomTerminalScheme } from '@/themes/terminalSchemes'
 import { applyThemeToDocument } from '@/themes/applyTheme'
+import { getSystemBackgroundIndex } from '@/utils/systemBackground'
 import {
   TERMINAL_RUNTIME_CONFIG_CHANGED_EVENT,
   diffTerminalRuntimeConfig,
@@ -20,7 +22,7 @@ import {
 const logger = createRendererLogger('service.userConfig')
 
 function isSystemBackgroundImage(image: string): boolean {
-  return /(?:^|\/)wall-\d+\.jpg(?:\?.*)?$/i.test(image) || image.includes('assets/backgroup/wall-')
+  return getSystemBackgroundIndex(image) !== null
 }
 
 export interface ShortcutConfig {
@@ -37,6 +39,8 @@ export interface BackgroundConfig {
   image: string
   opacity: number
   brightness: number
+  // Blur radius of the background image in px; absent in configs saved before it existed.
+  blur?: number
 }
 
 export const SUPPORTED_LANGUAGE_VALUES = [
@@ -74,6 +78,16 @@ export interface UserConfig {
   cursorBlink?: boolean
   lineHeight?: number
   localEchoEnabled?: boolean
+  terminalPadding?: number
+  contrastProtection?: boolean
+  // Id of a built-in or imported terminal color scheme; empty follows the app theme.
+  terminalColorScheme?: string
+  customTerminalSchemes?: CustomTerminalScheme[]
+  terminalStatusBar?: boolean
+  sessionLogAuto?: boolean
+  terminalNotification?: boolean
+  copyOnSelect?: boolean
+  multilinePasteConfirm?: boolean
   terminalType?: string
   middleMouseEvent?: 'paste' | 'contextMenu' | 'closeTab' | 'none'
   rightMouseEvent?: 'paste' | 'contextMenu' | 'none'
@@ -177,6 +191,15 @@ export function buildDefaultUserConfig(now: number = Date.now()): UserConfig {
     cursorBlink: true,
     lineHeight: 1,
     localEchoEnabled: false,
+    terminalPadding: 8,
+    contrastProtection: true,
+    terminalColorScheme: '',
+    customTerminalSchemes: [],
+    terminalStatusBar: true,
+    sessionLogAuto: false,
+    terminalNotification: true,
+    copyOnSelect: true,
+    multilinePasteConfirm: true,
     middleMouseEvent: 'paste',
     rightMouseEvent: 'contextMenu',
     watermark: 'open',
@@ -197,38 +220,24 @@ export function buildDefaultUserConfig(now: number = Date.now()): UserConfig {
       mode: 'none',
       image: '',
       opacity: 0.15,
-      brightness: 0.45
+      brightness: 0.45,
+      blur: 0
     }
   }
 }
 
 export class UserConfigStoreService {
-  constructor() {
-    this.initDB()
-  }
-
-  async initDB(): Promise<void> {
-    try {
-      // Ensure default config exists
-      const config = await window.api.kvGet({ key: 'userConfig' })
-      if (!config) {
-        // Create default config if it doesn't exist
-        await window.api.kvMutate({
-          action: 'set',
-          key: 'userConfig',
-          value: JSON.stringify(this.getDefaultConfig())
-        })
-      }
-    } catch (error) {
-      logger.error('Error initializing userConfig in SQLite', { error: error })
-    }
-  }
-
   private getDefaultConfig(): UserConfig {
     return buildDefaultUserConfig()
   }
 
-  async getConfig(): Promise<UserConfig> {
+  /**
+   * Read the stored config merged with defaults.
+   * By default a failed read falls back to defaults, which is only safe for display.
+   * Write paths must pass `strict` so a failed read aborts the write instead of
+   * persisting defaults over the stored config.
+   */
+  async getConfig(options: { strict?: boolean } = {}): Promise<UserConfig> {
     try {
       const result = await window.api.kvGet({ key: 'userConfig' })
       let savedConfig: any = {}
@@ -300,13 +309,16 @@ export class UserConfigStoreService {
       }
     } catch (error) {
       logger.error('Error getting config from SQLite', { error: error })
+      if (options.strict) {
+        throw error
+      }
       return this.getDefaultConfig()
     }
   }
 
   async saveConfig(config: Partial<UserConfig>): Promise<void> {
     try {
-      const currentConfig = await this.getConfig()
+      const currentConfig = await this.getConfig({ strict: true })
 
       const sanitizedConfig: UserConfig = {
         ...currentConfig,
@@ -383,6 +395,9 @@ export const SYNC_WHITELIST = [
   'cursorBlink',
   'lineHeight',
   'localEchoEnabled',
+  'terminalStatusBar',
+  'sessionLogAuto',
+  'terminalNotification',
   'terminalType',
   'middleMouseEvent',
   'rightMouseEvent',
@@ -421,6 +436,9 @@ export const SYNC_FIELD_VALIDATORS: Record<SyncWhitelistKey, (val: unknown) => b
   cursorBlink: (val) => typeof val === 'boolean',
   lineHeight: (val) => typeof val === 'number' && Number.isFinite(val) && val >= 1 && val <= 3,
   localEchoEnabled: (val) => typeof val === 'boolean',
+  terminalStatusBar: (val) => typeof val === 'boolean',
+  sessionLogAuto: (val) => typeof val === 'boolean',
+  terminalNotification: (val) => typeof val === 'boolean',
   terminalType: (val) =>
     typeof val === 'string' && ['xterm', 'xterm-256color', 'vt100', 'vt102', 'vt220', 'vt320', 'linux', 'scoansi', 'ansi'].includes(val),
   middleMouseEvent: (val) => typeof val === 'string' && ['paste', 'contextMenu', 'closeTab', 'none'].includes(val),
@@ -639,7 +657,7 @@ export async function applyRemoteConfig(
 ): Promise<void> {
   await remoteApplyGuard.run(async () => {
     // 1. Read current local config
-    const currentConfig = await userConfigStore.getConfig()
+    const currentConfig = await userConfigStore.getConfig({ strict: true })
 
     // 2. Identify actually changed fields (deep comparison for object-type fields)
     const changedFields: Partial<SyncableUserConfig> = {}

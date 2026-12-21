@@ -11,6 +11,10 @@ export type ApiProvider = 'anthropic' | 'bedrock' | 'litellm' | 'deepseek' | 'de
 export interface ApiHandlerOptions {
   apiModelId?: string
   taskId?: string // Used to identify the task in API requests
+  /** Use the provider's native tool-calling API instead of prompt-level XML tools. */
+  useNativeTools?: boolean
+  /** Workspace of the current task, used to filter the native tool list. */
+  workspace?: 'server' | 'database'
   awsAccessKey?: string
   awsSecretKey?: string
   awsSessionToken?: string
@@ -22,11 +26,17 @@ export interface ApiHandlerOptions {
   awsBedrockEndpoint?: string
   thinkingBudgetTokens?: number
   reasoningEffort?: string
+  /** Reasoning effort picked in the chat model selector; unset keeps the model default. */
+  chatReasoningEffort?: string
+  /** Fast output mode picked in the chat model selector. */
+  chatFastMode?: boolean
   requestTimeoutMs?: number
   onRetryAttempt?: (attempt: number, maxRetries: number, delay: number, error: any) => void
   liteLlmBaseUrl?: string
   liteLlmModelId?: string
   liteLlmApiKey?: string
+  // Endpoints bound to individual LiteLLM models, keyed by model name.
+  liteLlmModelConfigs?: Record<string, ModelEndpointConfig>
   defaultBaseUrl?: string
   defaultModelId?: string
   defaultApiKey?: string
@@ -40,12 +50,16 @@ export interface ApiHandlerOptions {
   anthropicBaseUrl?: string
   anthropicModelId?: string
   anthropicModelInfo?: Partial<ModelInfo>
+  // Endpoints bound to individual Anthropic models, keyed by model name.
+  anthropicModelConfigs?: Record<string, ModelEndpointConfig>
   needProxy?: boolean
   proxyConfig?: ProxyConfig
   openAiBaseUrl?: string
   openAiApiKey?: string
   openAiModelId?: string
   openAiModelInfo?: Partial<OpenAiCompatibleModelInfo>
+  // Endpoints bound to individual OpenAI Compatible models, keyed by model name.
+  openAiModelConfigs?: Record<string, OpenAiModelConfig>
   ollamaBaseUrl?: string
   ollamaModelId?: string
   ollamaApiOptionsCtxNum?: string
@@ -57,6 +71,77 @@ export interface ApiHandlerOptions {
 export type ApiConfiguration = ApiHandlerOptions & {
   apiProvider?: ApiProvider
   favoritedModelIds?: string[]
+}
+
+export const CHAT_REASONING_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const
+export type ChatReasoningEffort = (typeof CHAT_REASONING_EFFORTS)[number]
+
+// The value comes from renderer state, so anything outside the known levels is dropped.
+export function resolveChatReasoningEffort(value: unknown): ChatReasoningEffort | undefined {
+  return CHAT_REASONING_EFFORTS.find((effort) => effort === value)
+}
+
+// Fast mode on OpenAI-compatible endpoints: Claude models take Anthropic's
+// `speed`, everything else takes OpenAI's priority service tier.
+export function openAiCompatibleFastModeParams(modelId: string, fastMode: boolean | undefined): { speed?: 'fast'; service_tier?: 'priority' } {
+  if (!fastMode) return {}
+  return modelId.toLowerCase().includes('claude') ? { speed: 'fast' } : { service_tier: 'priority' }
+}
+
+// Identifies the chat run options a handler was built with, so a running task
+// can tell when they changed and rebuild its handler.
+export function chatRunOptionsKey(options: ApiHandlerOptions): string {
+  return `${resolveChatReasoningEffort(options.chatReasoningEffort) ?? ''}|${options.chatFastMode ? 'fast' : ''}`
+}
+
+// Endpoint bound to a single model name. modelId is the ID sent to the API when
+// it differs from the name, so one model can be added under several names.
+export interface ModelEndpointConfig {
+  baseUrl: string
+  apiKey: string
+  modelId?: string
+}
+
+export interface OpenAiModelConfig extends ModelEndpointConfig {
+  apiFormat?: OpenAiApiFormat
+}
+
+// Use the endpoint bound to the given OpenAI Compatible model, falling back to
+// the shared endpoint for models that have none.
+export function applyOpenAiModelConfig<T extends ApiHandlerOptions>(options: T, modelId: string | undefined = options.openAiModelId): T {
+  const modelConfig = modelId ? options.openAiModelConfigs?.[modelId] : undefined
+  if (!modelConfig) return options
+  return {
+    ...options,
+    openAiBaseUrl: modelConfig.baseUrl,
+    openAiApiKey: modelConfig.apiKey,
+    openAiModelId: modelConfig.modelId || modelId,
+    openAiModelInfo: modelConfig.apiFormat ? { ...options.openAiModelInfo, apiFormat: modelConfig.apiFormat } : options.openAiModelInfo
+  }
+}
+
+// Use the endpoint bound to the given LiteLLM model, falling back to the shared endpoint.
+export function applyLiteLlmModelConfig<T extends ApiHandlerOptions>(options: T, modelId: string | undefined = options.liteLlmModelId): T {
+  const modelConfig = modelId ? options.liteLlmModelConfigs?.[modelId] : undefined
+  if (!modelConfig) return options
+  return {
+    ...options,
+    liteLlmBaseUrl: modelConfig.baseUrl,
+    liteLlmApiKey: modelConfig.apiKey,
+    liteLlmModelId: modelConfig.modelId || modelId
+  }
+}
+
+// Use the endpoint bound to the given Anthropic model, falling back to the shared endpoint.
+export function applyAnthropicModelConfig<T extends ApiHandlerOptions>(options: T, modelId: string | undefined = options.anthropicModelId): T {
+  const modelConfig = modelId ? options.anthropicModelConfigs?.[modelId] : undefined
+  if (!modelConfig) return options
+  return {
+    ...options,
+    anthropicBaseUrl: modelConfig.baseUrl,
+    anthropicApiKey: modelConfig.apiKey,
+    anthropicModelId: modelConfig.modelId || modelId
+  }
 }
 
 // Map API provider to corresponding model ID configuration key
@@ -75,6 +160,15 @@ export const PROVIDER_MODEL_KEY_MAP: Record<string, string> = {
 interface PriceTier {
   tokenLimit: number // Upper limit (inclusive) of *input* tokens for this price. Use Infinity for the highest tier.
   price: number // Price per million tokens for this tier.
+}
+
+// Details of a model installed on a local runtime such as Ollama.
+export interface LocalModelDetail {
+  name: string
+  sizeBytes: number // size on disk
+  parameterSize?: string
+  quantization?: string
+  loadedBytes?: number // memory in use; set only while the model is loaded
 }
 
 export interface ModelInfo {
